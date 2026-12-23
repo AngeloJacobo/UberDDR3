@@ -43,6 +43,7 @@ module ddr3_phy #(
     parameter[0:0] ODELAY_SUPPORTED = 1, //set to 1 when ODELAYE2 is supported
                    USE_IO_TERMINATION = 0, //use IOBUF_DCIEN and IOBUFDS_DCIEN when 1
                    NO_IOSERDES_LOOPBACK = 1, // don't use IOSERDES loopback for bitslip training
+    parameter      IODELAY_GRP = "DDR3-GROUP", // unique IODELAY_GROUP per controller channel
               // The next parameters act more like a localparam (since user does not have to set this manually) but was added here to simplify port declaration
     parameter serdes_ratio = 4, // this controller is fixed as a 4:1 memory controller (CONTROLLER_CLK_PERIOD/DDR3_CLK_PERIOD = 4)
               wb_data_bits = DQ_BITS*LANES*serdes_ratio*2,
@@ -137,6 +138,10 @@ module ddr3_phy #(
     wire[LANES-1:0] oserdes_bitslip_reference;
     reg[$clog2(SYNC_RESET_DELAY):0] delay_before_release_reset;
     reg sync_rst = 0;
+    (* KEEP = "TRUE", dont_touch = "true" *) reg [LANES-1:0] sync_rst_dq_n  = {LANES{1'b0}};
+    (* KEEP = "TRUE", dont_touch = "true" *) reg [LANES-1:0] sync_rst_dqs_n = {LANES{1'b0}};
+    (* KEEP = "TRUE", dont_touch = "true" *) reg             sync_rst_cmd_n = 1'b0;
+    (* KEEP = "TRUE", dont_touch = "true" *) reg [LANES-1:0] bitslip_lane_n = {LANES{1'b0}};
     wire[1:0] ddr3_clk_inverted; // CK output when ODELAY is not supported (from ODDRs)
     wire ddr3_clk;
     reg toggle_dqs_q; //past value of i_controller_toggle_dqs
@@ -176,6 +181,16 @@ module ddr3_phy #(
         end
     end
 
+    // Launch per-lane SERDES reset and bitslip on negedge i_controller_clk
+    // so IOI control pins (OSERDESE2.RST, ISERDESE2.RST/BITSLIP) get
+    // half-period setup and hold margin to posedge CLKDIV across multi-bank interfaces.
+    always @(negedge i_controller_clk) begin
+        sync_rst_dq_n  <= {LANES{sync_rst}};
+        sync_rst_dqs_n <= {LANES{sync_rst}};
+        sync_rst_cmd_n <= sync_rst;
+        bitslip_lane_n <= i_controller_bitslip;
+    end
+
     //PHY cmd 
     generate
         for(gen_index = 0; gen_index < cmd_len; gen_index = gen_index + 1) begin
@@ -204,7 +219,7 @@ module ddr3_phy #(
                 .D3(i_controller_cmd[cmd_len*2 + gen_index]),
                 .D4(i_controller_cmd[cmd_len*3 + gen_index]),
                 .OCE(1'b1), // 1-bit input: Output data clock enable
-                .RST(sync_rst), // 1-bit input: Reset
+                .RST(sync_rst_cmd_n), // 1-bit input: Reset
                 // unused signals but were added here to make vivado happy
                 .SHIFTOUT1(), // SHIFTOUT1 / SHIFTOUT2: 1-bit (each) output: Data output expansion (1-bit each)
                 .SHIFTOUT2(),
@@ -258,7 +273,7 @@ module ddr3_phy #(
                 .D3(i_controller_cmd[cmd_len*2 + CMD_ODT]),
                 .D4(i_controller_cmd[cmd_len*3 + CMD_ODT]),
                 .OCE(1'b1), // 1-bit input: Output data clock enable
-                .RST(sync_rst), // 1-bit input: Reset
+                .RST(sync_rst_cmd_n), // 1-bit input: Reset
                 // unused signals but were added here to make vivado happy
                 .SHIFTOUT1(), // SHIFTOUT1 / SHIFTOUT2: 1-bit (each) output: Data output expansion (1-bit each)
                 .SHIFTOUT2(),
@@ -340,7 +355,7 @@ module ddr3_phy #(
             .D7(1'b1),
             .D8(1'b0),
             .OCE(1'b1), // 1-bit input: Output data clock enable
-            .RST(sync_rst), // 1-bit input: Reset
+            .RST(sync_rst_cmd_n), // 1-bit input: Reset
              // unused signals but were added here to make vivado happy
             .SHIFTOUT1(), // SHIFTOUT1 / SHIFTOUT2: 1-bit (each) output: Data output expansion (1-bit each)
             .SHIFTOUT2(),
@@ -364,7 +379,7 @@ module ddr3_phy #(
 
             //Delay the DQ
             // Delay resolution: 1/(32 x 2 x F REF ) = 78.125ps
-            (* IODELAY_GROUP="DDR3-GROUP" *)
+            (* IODELAY_GROUP=IODELAY_GRP *)
             `ifndef SIM_MODEL
                 ODELAYE2 #(
             `else 
@@ -542,7 +557,7 @@ module ddr3_phy #(
                     .T1(i_controller_dq_tri_control),
                     .TCE(1'b1),
                     .OCE(1'b1), // 1-bit input: Output data clock enable
-                    .RST(sync_rst), // 1-bit input: Reset
+                    .RST(sync_rst_dq_n[gen_index/8]), // 1-bit input: Reset
                     // unused signals but were added here to make vivado happy
                     .SHIFTOUT1(), // SHIFTOUT1 / SHIFTOUT2: 1-bit (each) output: Data output expansion (1-bit each)
                     .SHIFTOUT2(),
@@ -566,7 +581,7 @@ module ddr3_phy #(
                 //odelay adds an insertion delay of 600ps to the actual delay setting: https://support.xilinx.com/s/article/42133?language=en_US
                 //Delay the DQ
                 // Delay resolution: 1/(32 x 2 x F REF ) = 78.125ps
-                (* IODELAY_GROUP="DDR3-GROUP" *)
+                (* IODELAY_GROUP=IODELAY_GRP *)
                 `ifndef SIM_MODEL
                     ODELAYE2 #(
                 `else 
@@ -674,7 +689,7 @@ module ddr3_phy #(
                     .T1(i_controller_dq_tri_control),
                     .TCE(1'b1),
                     .OCE(1'b1), // 1-bit input: Output data clock enable
-                    .RST(sync_rst), // 1-bit input: Reset
+                    .RST(sync_rst_dq_n[gen_index/8]), // 1-bit input: Reset
                     // unused signals but were added here to make vivado happy
                     .SHIFTOUT1(), // SHIFTOUT1 / SHIFTOUT2: 1-bit (each) output: Data output expansion (1-bit each)
                     .SHIFTOUT2(),
@@ -715,7 +730,7 @@ module ddr3_phy #(
             // IDELAYE2: Input Fixed or Variable Delay Element
             // 7 Series
             // Xilinx HDL Libraries Guide, version 13.4
-            (* IODELAY_GROUP="DDR3-GROUP" *)
+            (* IODELAY_GROUP=IODELAY_GRP *)
             `ifndef SIM_MODEL
                 IDELAYE2 #(
             `else 
@@ -786,7 +801,7 @@ module ddr3_phy #(
                 // SHIFTOUT1-SHIFTOUT2: 1-bit (each) output: Data width expansion output ports
                 .SHIFTOUT1(),
                 .SHIFTOUT2(),
-                .BITSLIP(i_controller_bitslip[gen_index/8]),
+                .BITSLIP(bitslip_lane_n[gen_index/8]),
                 // 1-bit input: The BITSLIP pin performs a Bitslip operation synchronous to
                 // CLKDIV when asserted (active High). Subsequently, the data seen on the Q1
                 // to Q8 output ports will shift, as in a barrel-shifter operation, one
@@ -809,7 +824,7 @@ module ddr3_phy #(
                 .DDLY(idelay_data[gen_index]), // 1-bit input: Serial data from IDELAYE2
                 .OFB(), // 1-bit input: Data feedback from OSERDESE2
                 .OCLKB(), // 1-bit input: High speed negative edge output clock
-                .RST(sync_rst), // 1-bit input: Active high asynchronous reset
+                .RST(sync_rst_dq_n[gen_index/8]), // 1-bit input: Active high asynchronous reset
                 // SHIFTIN1-SHIFTIN2: 1-bit (each) input: Data width expansion input ports
                 .SHIFTIN1(),
                 .SHIFTIN2()
@@ -853,7 +868,7 @@ module ddr3_phy #(
                     .D8(i_controller_dm[gen_index + LANES*7]), 
                     .TCE(1'b0),
                     .OCE(1'b1), // 1-bit input: Output data clock enable
-                    .RST(sync_rst), // 1-bit input: Reset
+                    .RST(sync_rst_dq_n[gen_index]), // 1-bit input: Reset
                      // unused signals but were added here to make vivado happy
                     .SHIFTOUT1(), // SHIFTOUT1 / SHIFTOUT2: 1-bit (each) output: Data output expansion (1-bit each)
                     .SHIFTOUT2(),
@@ -879,7 +894,7 @@ module ddr3_phy #(
                 //odelay adds an insertion delay of 600ps to the actual delay setting: https://support.xilinx.com/s/article/42133?language=en_US
                 //Delay the DQ
                 // Delay resolution: 1/(32 x 2 x F REF ) = 78.125ps
-                (* IODELAY_GROUP="DDR3-GROUP" *)
+                (* IODELAY_GROUP=IODELAY_GRP *)
                 `ifndef SIM_MODEL
                     ODELAYE2 #(
                 `else 
@@ -955,7 +970,7 @@ module ddr3_phy #(
                     .D8(i_controller_dm[gen_index + LANES*7]), 
                     .TCE(1'b0),
                     .OCE(1'b1), // 1-bit input: Output data clock enable
-                    .RST(sync_rst), // 1-bit input: Reset
+                    .RST(sync_rst_dq_n[gen_index]), // 1-bit input: Reset
                      // unused signals but were added here to make vivado happy
                     .SHIFTOUT1(), // SHIFTOUT1 / SHIFTOUT2: 1-bit (each) output: Data output expansion (1-bit each)
                     .SHIFTOUT2(),
@@ -1030,7 +1045,7 @@ module ddr3_phy #(
                     .T1(i_controller_dqs_tri_control),
                     .TCE(1'b1),
                     .OCE(1'b1), // 1-bit input: Output data clock enable
-                    .RST(sync_rst), // 1-bit input: Reset
+                    .RST(sync_rst_dqs_n[gen_index]), // 1-bit input: Reset
                      // unused signals but were added here to make vivado happy
                     .SHIFTOUT1(), // SHIFTOUT1 / SHIFTOUT2: 1-bit (each) output: Data output expansion (1-bit each)
                     .SHIFTOUT2(),
@@ -1053,7 +1068,7 @@ module ddr3_phy #(
                 // 7 Series
                 // Xilinx HDL Libraries Guide, version 13.4
                 //Delay the DQ
-                (* IODELAY_GROUP="DDR3-GROUP" *)
+                (* IODELAY_GROUP=IODELAY_GRP *)
                 `ifndef SIM_MODEL
                     ODELAYE2 #(
                 `else 
@@ -1172,7 +1187,7 @@ module ddr3_phy #(
                     .T1(i_controller_dqs_tri_control),
                     .TCE(1'b1),
                     .OCE(1'b1), // 1-bit input: Output data clock enable
-                    .RST(sync_rst), // 1-bit input: Reset
+                    .RST(sync_rst_dqs_n[gen_index]), // 1-bit input: Reset
                      // unused signals but were added here to make vivado happy
                     .SHIFTOUT1(), // SHIFTOUT1 / SHIFTOUT2: 1-bit (each) output: Data output expansion (1-bit each)
                     .SHIFTOUT2(),
@@ -1215,7 +1230,7 @@ module ddr3_phy #(
             // IDELAYE2: Input Fixed or Variable Delay Element
             // 7 Series
             // Xilinx HDL Libraries Guide, version 13.4
-            (* IODELAY_GROUP="DDR3-GROUP" *)
+            (* IODELAY_GROUP=IODELAY_GRP *)
             `ifndef SIM_MODEL
                 IDELAYE2 #(
             `else 
@@ -1287,7 +1302,7 @@ module ddr3_phy #(
                 // SHIFTOUT1-SHIFTOUT2: 1-bit (each) output: Data width expansion output ports
                 .SHIFTOUT1(),
                 .SHIFTOUT2(),
-                .BITSLIP(i_controller_bitslip[gen_index]),
+                .BITSLIP(bitslip_lane_n[gen_index]),
                 // 1-bit input: The BITSLIP pin performs a Bitslip operation synchronous to
                 // CLKDIV when asserted (active High). Subsequently, the data seen on the Q1
                 // to Q8 output ports will shift, as in a barrel-shifter operation, one
@@ -1310,7 +1325,7 @@ module ddr3_phy #(
                 .DDLY(idelay_dqs[gen_index]), // 1-bit input: Serial data from IDELAYE2
                 .OFB(), // 1-bit input: Data feedback from OSERDESE2
                 .OCLKB(), // 1-bit input: High speed negative edge output clock
-                .RST(sync_rst), // 1-bit input: Active high asynchronous reset
+                .RST(sync_rst_dqs_n[gen_index]), // 1-bit input: Active high asynchronous reset
                 // SHIFTIN1-SHIFTIN2: 1-bit (each) input: Data width expansion input ports
                 .SHIFTIN1(),
                 .SHIFTIN2()
@@ -1382,7 +1397,7 @@ module ddr3_phy #(
                     // SHIFTOUT1-SHIFTOUT2: 1-bit (each) output: Data width expansion output ports
                     .SHIFTOUT1(),
                     .SHIFTOUT2(),
-                    .BITSLIP(i_controller_bitslip[gen_index]),
+                    .BITSLIP(bitslip_lane_n[gen_index]),
                     // 1-bit input: The BITSLIP pin performs a Bitslip operation synchronous to
                     // CLKDIV when asserted (active High). Subsequently, the data seen on the Q1
                     // to Q8 output ports will shift, as in a barrel-shifter operation, one
@@ -1405,7 +1420,7 @@ module ddr3_phy #(
                     .DDLY(), // 1-bit input: Serial data from IDELAYE2
                     .OFB(oserdes_bitslip_reference[gen_index]), // 1-bit input: Data feedback from OSERDESE2
                     .OCLKB(), // 1-bit input: High speed negative edge output clock
-                    .RST(sync_rst), // 1-bit input: Active high asynchronous reset
+                    .RST(sync_rst_dqs_n[gen_index]), // 1-bit input: Active high asynchronous reset
                     // SHIFTIN1-SHIFTIN2: 1-bit (each) input: Data width expansion input ports
                     .SHIFTIN1(),
                     .SHIFTIN2()
@@ -1441,7 +1456,7 @@ module ddr3_phy #(
                     .D7(1'b1),
                     .D8(1'b1),
                     .OCE(1'b1), // 1-bit input: Output data clock enable
-                    .RST(sync_rst), // 1-bit input: Reset
+                    .RST(sync_rst_dqs_n[gen_index]), // 1-bit input: Reset
                      // unused signals but were added here to make vivado happy
                     .SHIFTOUT1(), // SHIFTOUT1 / SHIFTOUT2: 1-bit (each) output: Data output expansion (1-bit each)
                     .SHIFTOUT2(),
@@ -1471,7 +1486,7 @@ module ddr3_phy #(
     // IDELAYCTRL: IDELAYE2/ODELAYE2 Tap Delay Value Control
     // 7 Series
     // Xilinx HDL Libraries Guide, version 13.4
-    (* IODELAY_GROUP="DDR3-GROUP" *)
+    (* IODELAY_GROUP=IODELAY_GRP *)
     `ifndef SIM_MODEL
         IDELAYCTRL IDELAYCTRL_inst (
     `else 
