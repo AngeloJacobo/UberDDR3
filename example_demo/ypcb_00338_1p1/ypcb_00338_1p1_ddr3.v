@@ -1,9 +1,13 @@
 `default_nettype none
 `timescale 1ps / 1ps
 
-module ypcb_00338_1p1_ddr3 (
+module ypcb_00338_1p1_ddr3 #(
+    parameter integer BYTE_LANES = 8,
+    parameter integer DDR3_SPEED = 667
+) (
     input  wire        clk50,
     input  wire        rst_n,
+    output wire        board_rst_n,
 
     output wire [0:0]  ddr3_ck_p,
     output wire [0:0]  ddr3_ck_n,
@@ -22,7 +26,10 @@ module ypcb_00338_1p1_ddr3 (
 
     output wire [2:0]  led
 );
-    localparam integer BYTE_LANES = 1;
+    localparam integer CTRL_CLK_PERIOD_PS = (DDR3_SPEED == 1066) ? 7_500 :
+                                            (DDR3_SPEED == 800)  ? 10_000 : 12_000;
+    localparam integer DDR3_CLK_PERIOD_PS = (DDR3_SPEED == 1066) ? 1_875 :
+                                            (DDR3_SPEED == 800)  ? 2_500 : 3_000;
     localparam integer WB_ADDR_BITS = 15 + 10 + 3 - 3;
     localparam integer WB_DATA_BITS = 8 * BYTE_LANES * 8;
     localparam integer WB_SEL_BITS = WB_DATA_BITS / 8;
@@ -39,11 +46,15 @@ module ypcb_00338_1p1_ddr3 (
 
     wire bist_done = calib_complete && (debug1[4:0] == 5'd23);
 
+    assign board_rst_n = 1'b1;
+
     assign led[0] = bist_done;
     assign led[1] = !bist_done;
     assign led[2] = clk_locked;
 
-    clk_wiz clk_wiz_inst (
+    clk_wiz #(
+        .DDR3_SPEED(DDR3_SPEED)
+    ) clk_wiz_inst (
         .clk_in1(clk50),
         .clk_out1(controller_clk),
         .clk_out2(ddr3_clk),
@@ -54,8 +65,8 @@ module ypcb_00338_1p1_ddr3 (
     );
 
     ddr3_top #(
-        .CONTROLLER_CLK_PERIOD(12_000),
-        .DDR3_CLK_PERIOD(3_000),
+        .CONTROLLER_CLK_PERIOD(CTRL_CLK_PERIOD_PS),
+        .DDR3_CLK_PERIOD(DDR3_CLK_PERIOD_PS),
         .ROW_BITS(15),
         .COL_BITS(10),
         .BA_BITS(3),
@@ -114,9 +125,9 @@ module ypcb_00338_1p1_ddr3 (
         .o_ddr3_we_n(ddr3_we_n),
         .o_ddr3_addr(ddr3_addr),
         .o_ddr3_ba_addr(ddr3_ba),
-        .io_ddr3_dq(ddr3_dq[7:0]),
-        .io_ddr3_dqs(ddr3_dqs_p[0:0]),
-        .io_ddr3_dqs_n(ddr3_dqs_n[0:0]),
+        .io_ddr3_dq(ddr3_dq[8*BYTE_LANES-1:0]),
+        .io_ddr3_dqs(ddr3_dqs_p[BYTE_LANES-1:0]),
+        .io_ddr3_dqs_n(ddr3_dqs_n[BYTE_LANES-1:0]),
         .o_ddr3_dm(ddr3_dm_unused),
         .o_ddr3_odt(ddr3_odt),
         .o_calib_complete(calib_complete),
