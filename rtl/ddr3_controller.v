@@ -541,6 +541,9 @@ module ddr3_controller #(
     
     (* mark_debug = "true" *) reg[$clog2(DONE_CALIBRATE)-1:0] state_calibrate;
     reg[STORED_DQS_SIZE*8-1:0] dqs_store = 0;
+    reg[STORED_DQS_SIZE*8-1:0] dqs_scan_sr = 0;
+    reg dqs_scan_match_q = 1'b0;
+    reg dqs_scan_eval_q  = 1'b0;
     reg[$clog2(STORED_DQS_SIZE)-1:0] dqs_count_repeat = 0;
     reg[$clog2(STORED_DQS_SIZE*8)-1:0] dqs_start_index = 0;
     reg[$clog2(STORED_DQS_SIZE*8)-1:0] dqs_start_index_stored = 0;
@@ -570,6 +573,7 @@ module ddr3_controller #(
     reg[$clog2(READ_ACK_PIPE_WIDTH-1):0] write_ack_index_q = 1, write_ack_index_d = 1;
     reg index_read_pipe; //tells which delay_read_pipe will be updated (there are two delay_read_pipe)
     reg index_wb_data; //tells which o_wb_data_q will be sent to o_wb_data
+    (* keep = "true", KEEP = "TRUE", dont_touch = "true" *) reg [LANES-1:0] index_wb_data_lane_q = {LANES{1'b0}};
     reg[1:0] delay_read_pipe[1:0]; //delay when each lane will retrieve i_phy_iserdes_data (since different lanes might not be aligned with each other and needs to be retrieved at a different time)
     reg[wb_data_bits - 1:0] o_wb_data_q[1:0]; //store data retrieved from i_phy_iserdes_data to be sent to o_wb_data
     wire[wb_data_bits - 1:0] o_wb_data_q_current;
@@ -594,6 +598,7 @@ module ddr3_controller #(
     reg[127:0] write_pattern = 0;
     reg[63:0] write_pattern_lane = 0;
     reg[$clog2(64):0] data_start_index[LANES-1:0];   
+    (* keep = "true", KEEP = "TRUE", dont_touch = "true" *) reg [$clog2(64):0] dsi_late_q [LANES-1:0];
     reg[LANES-1:0] lane_write_dq_late = 0;    
     reg[LANES-1:0] lane_read_dq_early = 0;    
     reg[4:0] odelay_data_cntvaluein[LANES-1:0]; 
@@ -601,6 +606,9 @@ module ddr3_controller #(
     reg[4:0] idelay_data_cntvaluein[LANES-1:0];
     reg[4:0] idelay_data_cntvaluein_prev;
     reg[4:0] idelay_dqs_cntvaluein[LANES-1:0];
+    reg[LANES-1:0] idelay_data_is0_q = {LANES{(DATA_INITIAL_IDELAY_TAP[4:0] == 5'd0)}};
+    reg[LANES-1:0] idelay_dqs_is0_q  = {LANES{(DQS_INITIAL_IDELAY_TAP[4:0] == 5'd0)}};
+    reg            idelay_data_prev31_q = 1'b0;
     reg[$clog2(REPEAT_CLK_SAMPLING):0] sample_clk_repeat = 0;
     reg stored_write_level_feedback = 0;
     reg[5:0] start_index_check = 0;
@@ -627,7 +635,9 @@ module ddr3_controller #(
     reg[LANES-1:0] wb2_phy_idelay_dqs_ld = 0;
     (* mark_debug ="true" *)reg[LANES-1:0] write_level_fail = 0;
     reg[lanes_clog2-1:0] wb2_write_lane = 0;
-    reg sync_rst_wb2 = 0, sync_rst_controller = 0, current_rank_rst = 0;
+    reg sync_rst_wb2 = 0, sync_rst_controller = 0;
+    (* keep = "true", KEEP = "TRUE", dont_touch = "true" *) reg current_rank_rst = 1'b0;
+    (* keep = "true", KEEP = "TRUE", dont_touch = "true" *) reg sync_rst_rom_q   = 1'b0;
     reg reset_from_wb2 = 0, reset_from_calibrate = 0, reset_from_test = 0, repeat_test = 0;
     reg reset_after_rank_1 = 0; // reset after calibration rank 1 to switch to rank 2
     reg current_rank = 0;
@@ -676,8 +686,20 @@ module ddr3_controller #(
     reg stage1_do_act, stage1_do_act_d;
     reg force_o_wb_stall_high_q, force_o_wb_stall_high_d;
     reg force_o_wb_stall_calib_high_q, force_o_wb_stall_calib_high_d;
-    reg[1:0] prep_done;
+    reg[3:0] prep_done = 0;
+    (* keep = "true", KEEP = "TRUE", dont_touch = "true" *) reg[lanes_clog2-1:0] lane_mux_b0_q  = 0;
+    (* keep = "true", KEEP = "TRUE", dont_touch = "true" *) reg[lanes_clog2-1:0] lane_mux_b1_q  = 0;
+    (* keep = "true", KEEP = "TRUE", dont_touch = "true" *) reg[lanes_clog2-1:0] lane_mux_b2_q  = 0;
+    (* keep = "true", KEEP = "TRUE", dont_touch = "true" *) reg[lanes_clog2-1:0] lane_mux_b3_q  = 0;
+    (* keep = "true", KEEP = "TRUE", dont_touch = "true" *) reg[lanes_clog2-1:0] lane_bsref_q   = 0;
+    (* keep = "true", KEEP = "TRUE", dont_touch = "true" *) reg[lanes_clog2-1:0] lane_dqs_q     = 0;
+    (* keep = "true", KEEP = "TRUE", dont_touch = "true" *) reg[lanes_clog2-1:0] lane_phy_cnt_q = 0;
+    reg[7:0] cur_bsref_q = 8'd0;
+    reg[7:0] cur_dqs_q   = 8'd0;
+    reg[3:0] wp_byte_sel_q = 0;
+    reg[5:0] start_idx_chk_q = 0;
     reg write_pattern_matches;
+    reg start_data_matches = 1'b0;
     
     // initial block for all regs
     initial begin
@@ -721,6 +743,7 @@ module ddr3_controller #(
             idelay_dqs_cntvaluein[index] = DQS_INITIAL_IDELAY_TAP[4:0];
             dq_target_index[index] = 0;
             data_start_index[index] = 0;
+            dsi_late_q[index] = 0;
         end
     end
     /*********************************************************************************************************************************************/
@@ -857,15 +880,18 @@ module ddr3_controller #(
     
 
     /******************************************* Reset Sequence ROM Controller *******************************************/
+    wire sync_rst_ctrl_d = !i_rst_n || reset_from_wb2 || reset_from_calibrate || reset_from_test || reset_after_rank_1;
+    wire cur_rank_rst_d  = !i_rst_n || reset_from_wb2 || reset_from_calibrate || reset_from_test;
     always @(posedge i_controller_clk) begin
-        sync_rst_controller <= !i_rst_n || reset_from_wb2 || reset_from_calibrate || reset_from_test || reset_after_rank_1;
-        current_rank_rst <= !i_rst_n || reset_from_wb2 || reset_from_calibrate || reset_from_test;
-        sync_rst_wb2 <= !i_rst_n;
+        sync_rst_controller <= sync_rst_ctrl_d;
+        current_rank_rst    <= cur_rank_rst_d;
+        sync_rst_rom_q      <= sync_rst_ctrl_d;
+        sync_rst_wb2        <= !i_rst_n;
     end
     assign o_phy_reset = current_rank_rst; // PHY will not reset when transitioning from rank 0 to rank 1
     
     always @(posedge i_controller_clk) begin
-        if(sync_rst_controller) begin
+        if(sync_rst_rom_q) begin
             `ifdef FORMAL_COVER
                 instruction_address <= 21;
             `else
@@ -1090,7 +1116,7 @@ module ddr3_controller #(
                                 stage2_data_unaligned[((DQ_BITS*LANES)*5 + 8*index) +: 8], stage2_data_unaligned[((DQ_BITS*LANES)*4 + 8*index) +: 8], 
                                 stage2_data_unaligned[((DQ_BITS*LANES)*3 + 8*index) +: 8], stage2_data_unaligned[((DQ_BITS*LANES)*2 + 8*index) +: 8],
                                 stage2_data_unaligned[((DQ_BITS*LANES)*1 + 8*index) +: 8], stage2_data_unaligned[((DQ_BITS*LANES)*0 + 8*index) +: 8] }
-                            << {data_start_index[index][$clog2(64):1], 1'b0} ) | unaligned_data[index];
+                            << {data_start_index[index][$clog2(64):3], 3'b000} ) | unaligned_data[index];
                             // data_start_index is set to 1 so this if statement will pass, but shift left is zero (lsb of data_start_index is removed) which means 
                             // DQ is 1 whole controller cycle early (happens in Kintex-7 with OpenXC7)
                     {unaligned_dm[index], {
@@ -1121,7 +1147,7 @@ module ddr3_controller #(
                             stage2_data_unaligned[((DQ_BITS*LANES)*5 + 8*index) +: 8], stage2_data_unaligned[((DQ_BITS*LANES)*4 + 8*index) +: 8], 
                             stage2_data_unaligned[((DQ_BITS*LANES)*3 + 8*index) +: 8], stage2_data_unaligned[((DQ_BITS*LANES)*2 + 8*index) +: 8],
                             stage2_data_unaligned[((DQ_BITS*LANES)*1 + 8*index) +: 8], stage2_data_unaligned[((DQ_BITS*LANES)*0 + 8*index) +: 8] }
-                            << data_start_index[index]) | unaligned_data[index];
+                            << {data_start_index[index][$clog2(64):3], 3'b000}) | unaligned_data[index];
                     /*
                     // Example with LANE 0:
                     // Burst_0 to burst_7 of unaligned LANE 0 will be extracted which will be shifted by data_start_index.
@@ -1446,7 +1472,8 @@ module ddr3_controller #(
 
     always @(posedge i_controller_clk) begin
         for(index = 0; index < LANES; index = index + 1) begin
-            late_dq[index] <= (lane_write_dq_late[index] && (data_start_index[index] != 0)) && (STAGE2_DATA_DEPTH > 1);
+            dsi_late_q[index] <= data_start_index[index];
+            late_dq[index] <= (lane_write_dq_late[index] && (dsi_late_q[index] != 0)) && (STAGE2_DATA_DEPTH > 1);
         end
     end
     
@@ -2120,17 +2147,25 @@ module ddr3_controller #(
         o_wb_stall_calib = o_wb_stall_int_q || force_o_wb_stall_calib_high_q;
     end
 
+    // Replicate calibration/BIST stall flag to isolate high-fanout CE cones from stage1/addr/data
+    (* keep = "true", KEEP = "TRUE", dont_touch = "true" *) reg o_wb_stall_bist_fsm_q = 1'b1;
+    (* keep = "true", KEEP = "TRUE", dont_touch = "true" *) reg o_wb_stall_bist_data_q = 1'b1;
+
     // register previous value of cmd_ck_en
     always @(posedge i_controller_clk) begin
         if(sync_rst_controller) begin
             prev_cmd_ck_en <= 0;
             force_o_wb_stall_high_q <= 0;
             force_o_wb_stall_calib_high_q <= 0;
+            o_wb_stall_bist_fsm_q <= 1'b1;
+            o_wb_stall_bist_data_q <= 1'b1;
         end
         else begin
             prev_cmd_ck_en <= cmd_ck_en;
             force_o_wb_stall_high_q <= force_o_wb_stall_high_d;
             force_o_wb_stall_calib_high_q <= force_o_wb_stall_calib_high_d;
+            o_wb_stall_bist_fsm_q <= o_wb_stall_int_d || force_o_wb_stall_calib_high_d;
+            o_wb_stall_bist_data_q <= o_wb_stall_int_d || force_o_wb_stall_calib_high_d;
         end
     end
     
@@ -2141,6 +2176,7 @@ module ddr3_controller #(
         if(sync_rst_controller) begin
             index_read_pipe <= 0;
             index_wb_data <= 0;
+            index_wb_data_lane_q <= {LANES{1'b0}};
             write_dqs_val <= 0;
             write_dqs_q <= 0;
             write_dqs <= 0;
@@ -2276,12 +2312,14 @@ module ddr3_controller #(
             if(ECC_ENABLE != 3) begin
                 if(o_wb_ack_read_q[0][0]) begin 
                     index_wb_data <= !index_wb_data; //alternatingly uses the o_wb_data_q (either 0 or 1)
+                    index_wb_data_lane_q <= ~index_wb_data_lane_q;
                 end
             end
             else begin
                 // last bit of AUX is high if ECC request (wb ack does not go high at ECC reqs)
                 if(o_wb_ack_read_q[0][0] || o_wb_ack_read_q[0][AUX_WIDTH]) begin 
                     index_wb_data <= !index_wb_data; //alternatingly uses the o_wb_data_q (either 0 or 1)
+                    index_wb_data_lane_q <= ~index_wb_data_lane_q;
                 end
             end
             
@@ -2327,7 +2365,17 @@ module ddr3_controller #(
             end
        end
     end
-    assign o_wb_data_q_current = o_wb_data_q[index_wb_data];
+    genvar g_wbd_l, g_wbd_b;
+    generate
+        for (g_wbd_l = 0; g_wbd_l < LANES; g_wbd_l = g_wbd_l + 1) begin : g_wbd_lane
+            for (g_wbd_b = 0; g_wbd_b < 8; g_wbd_b = g_wbd_b + 1) begin : g_wbd_beat
+                assign o_wb_data_q_current[((DQ_BITS*LANES)*g_wbd_b + 8*g_wbd_l) +: 8] =
+                    index_wb_data_lane_q[g_wbd_l]
+                        ? o_wb_data_q[1][((DQ_BITS*LANES)*g_wbd_b + 8*g_wbd_l) +: 8]
+                        : o_wb_data_q[0][((DQ_BITS*LANES)*g_wbd_b + 8*g_wbd_l) +: 8];
+            end
+        end
+    endgenerate
 
     generate
         if(ECC_ENABLE == 0) begin: ecc_disabled_wishbone_out
@@ -2386,11 +2434,23 @@ module ddr3_controller #(
     
 
     /******************************************************* Read/Write Calibration Sequence *******************************************************/
+    // Pipelined cross-3-bank 9:1 SERDES muxes & IOI CNTVALUEIN selector isolation
+    always @(posedge i_controller_clk) begin
+        lane_bsref_q   <= lane;
+        lane_dqs_q     <= lane;
+        lane_phy_cnt_q <= lane;
+        cur_bsref_q    <= i_phy_iserdes_bitslip_reference[lane_bsref_q*serdes_ratio*2 +: 8];
+        cur_dqs_q      <= i_phy_iserdes_dqs[serdes_ratio*2*lane_dqs_q +: 8];
+    end
+
     always @(posedge i_controller_clk) begin
         if(sync_rst_controller) begin
             state_calibrate <= IDLE;
             train_delay <= 0;
             dqs_store <= 0;
+            dqs_scan_sr <= 0;
+            dqs_scan_match_q <= 1'b0;
+            dqs_scan_eval_q  <= 1'b0;
             dqs_count_repeat <= 0;
             dqs_start_index <= 0;
             dqs_target_index <= 0;
@@ -2402,6 +2462,7 @@ module ddr3_controller #(
             o_phy_idelay_dqs_ld <= 0;
             lane_times_8 <= 0;
             idelay_data_cntvaluein_prev <= 0;
+            idelay_data_prev31_q <= 1'b0;
             initial_dqs <= 1;
             lane <= 0;
             dqs_bitslip_arrangement <= 0;
@@ -2410,17 +2471,13 @@ module ddr3_controller #(
             write_calib_odt <= 0;
             prev_write_level_feedback <= 1;
             calib_stb <= 0;//actual request flag
-            calib_sel <= 0;
-            calib_aux <= 0; //AUX ID
-            calib_we <= 0; //write-enable
-            calib_addr <= 0;
-            calib_data <= 0;
             pause_counter <= 0;
             read_data_store <= 0;
             write_pattern <= 0;
             write_pattern_lane <= 0;
             read_lane_data_shifted <= 0;
             write_pattern_matches <= 0;
+            start_data_matches <= 1'b0;
             added_read_pipe_max <= 0;
             dqs_start_index_stored <= 0;
             dqs_start_index_repeat <= 0;        
@@ -2455,6 +2512,8 @@ module ddr3_controller #(
                 odelay_dqs_cntvaluein[index] <= DQS_INITIAL_ODELAY_TAP[4:0];
                 idelay_data_cntvaluein[index] <= DATA_INITIAL_IDELAY_TAP[4:0];
                 idelay_dqs_cntvaluein[index] <= DQS_INITIAL_IDELAY_TAP[4:0];
+                idelay_data_is0_q[index] <= (DATA_INITIAL_IDELAY_TAP[4:0] == 5'd0);
+                idelay_dqs_is0_q[index]  <= (DQS_INITIAL_IDELAY_TAP[4:0] == 5'd0);
                 dq_target_index[index] <= 0;
             end
         end
@@ -2472,6 +2531,7 @@ module ddr3_controller #(
             lane_times_8 <= lane << 3;
             /* verilator lint_on WIDTH */
             idelay_data_cntvaluein_prev <= idelay_data_cntvaluein[lane];
+            idelay_data_prev31_q <= (idelay_data_cntvaluein[lane] == 5'd31);
             reset_from_calibrate <= 0;
             reset_after_rank_1 <= 0; // reset for dual rank
             prep_done <= 0;
@@ -2481,6 +2541,8 @@ module ddr3_controller #(
                 odelay_dqs_cntvaluein[wb2_write_lane] <= wb2_phy_odelay_dqs_ld[wb2_write_lane]? wb2_phy_odelay_dqs_cntvaluein : odelay_dqs_cntvaluein[wb2_write_lane];
                 idelay_data_cntvaluein[wb2_write_lane] <= wb2_phy_idelay_data_ld[wb2_write_lane]? wb2_phy_idelay_data_cntvaluein : idelay_data_cntvaluein[wb2_write_lane];
                 idelay_dqs_cntvaluein[wb2_write_lane] <= wb2_phy_idelay_dqs_ld[wb2_write_lane]? wb2_phy_idelay_dqs_cntvaluein : idelay_dqs_cntvaluein[wb2_write_lane];
+                if (wb2_phy_idelay_data_ld[wb2_write_lane]) idelay_data_is0_q[wb2_write_lane] <= (wb2_phy_idelay_data_cntvaluein == 5'd0);
+                if (wb2_phy_idelay_dqs_ld[wb2_write_lane])  idelay_dqs_is0_q[wb2_write_lane]  <= (wb2_phy_idelay_dqs_cntvaluein == 5'd0);
                 o_phy_odelay_data_ld <= wb2_phy_odelay_data_ld;
                 o_phy_odelay_dqs_ld <= wb2_phy_odelay_dqs_ld;
                 o_phy_idelay_data_ld <= wb2_phy_idelay_data_ld;
@@ -2488,11 +2550,21 @@ module ddr3_controller #(
                 lane <= wb2_write_lane;
             end
             else if(!final_calibration_done) begin
-                // increase cntvalue every load to prepare for possible next load
-                odelay_data_cntvaluein[lane] <= o_phy_odelay_data_ld[lane]? odelay_data_cntvaluein[lane] + 1: odelay_data_cntvaluein[lane];
-                odelay_dqs_cntvaluein[lane] <= o_phy_odelay_dqs_ld[lane]? odelay_dqs_cntvaluein[lane] + 1: odelay_dqs_cntvaluein[lane];
-                idelay_data_cntvaluein[lane] <= o_phy_idelay_data_ld[lane]? idelay_data_cntvaluein[lane] + 1: idelay_data_cntvaluein[lane];
-                idelay_dqs_cntvaluein[lane] <= o_phy_idelay_dqs_ld[lane]? idelay_dqs_cntvaluein[lane] + 1: idelay_dqs_cntvaluein[lane];
+                // increase cntvalue every load to prepare for possible next load (per-lane local increment avoids 9:1 mux before +1)
+                for(index = 0; index < LANES; index = index + 1) begin
+                    if(lane == index[lanes_clog2-1:0]) begin
+                        if(o_phy_odelay_data_ld[index]) odelay_data_cntvaluein[index] <= odelay_data_cntvaluein[index] + 5'd1;
+                        if(o_phy_odelay_dqs_ld[index])  odelay_dqs_cntvaluein[index]  <= odelay_dqs_cntvaluein[index]  + 5'd1;
+                        if(o_phy_idelay_data_ld[index]) begin
+                            idelay_data_cntvaluein[index] <= idelay_data_cntvaluein[index] + 5'd1;
+                            idelay_data_is0_q[index]      <= (idelay_data_cntvaluein[index] == 5'd31);
+                        end
+                        if(o_phy_idelay_dqs_ld[index]) begin
+                            idelay_dqs_cntvaluein[index]  <= idelay_dqs_cntvaluein[index]  + 5'd1;
+                            idelay_dqs_is0_q[index]       <= (idelay_dqs_cntvaluein[index] == 5'd31);
+                        end
+                    end
+                end
             end
             // high initial_dqs is the time when the IDELAY of dqs and dq is not yet calibrated 
             // dqs_target_index_value = dqs_start_index_stored[0]? dqs_start_index_stored + 2: dqs_start_index_stored + 1; // move to next odd (if 3 then 5, if 4 then 5)
@@ -2506,10 +2578,10 @@ module ddr3_controller #(
                 dq_target_index[lane] <= {1'b0, dqs_target_index_value}; // target index for DQ (just same as DQS)
                 dqs_target_index_orig <= dqs_target_index_value; // this will remain the same until we finish calibrating this whole lane
             end
-            if(idelay_dqs_cntvaluein[lane] == 0) begin //the DQS got past cntvalue of 31 (and goes back to zero) THUS the target index should also go back (to previous odd)
+            if(idelay_dqs_is0_q[lane]) begin //the DQS got past cntvalue of 31 (and goes back to zero) THUS the target index should also go back (to previous odd)
                 dqs_target_index <= dqs_target_index_orig - 2;
             end
-            if(idelay_data_cntvaluein[lane] == 0 && idelay_data_cntvaluein_prev == 31) begin //the DQ got past cntvalue of 31 (and goes back to zero) thus the target index should also go back (to previous odd)
+            if(idelay_data_is0_q[lane] && idelay_data_prev31_q) begin //the DQ got past cntvalue of 31 (and goes back to zero) thus the target index should also go back (to previous odd)
                 dq_target_index[lane] <= dqs_target_index_orig - 2;
             end
 
@@ -2518,6 +2590,7 @@ module ddr3_controller #(
                 IDLE: if(i_phy_idelayctrl_rdy && instruction_address == 13) begin //we are now inside instruction 15 with maximum delay
                         state_calibrate <= DLL_OFF? ISSUE_WRITE_1 : BITSLIP_DQS_TRAIN_1; // If DLL Off then dont do any calibration, go straight to write-read
                         lane <= 0;
+                        train_delay <= 3;
                         o_phy_odelay_data_ld <= {LANES{1'b1}};
                         o_phy_odelay_dqs_ld <= {LANES{1'b1}};
                         o_phy_idelay_data_ld <= {LANES{1'b1}};
@@ -2550,7 +2623,7 @@ module ddr3_controller #(
                         and returns back to its initial state.
                         */
                         // bitslip basically is changing the arrangement of bytes on IOSERDES
-                        if(i_phy_iserdes_bitslip_reference[lane*serdes_ratio*2 +: 8] == 8'b0111_1000) begin //initial arrangement
+                        if(cur_bsref_q == 8'b0111_1000) begin //initial arrangement (pipelined)
                             state_calibrate <= MPR_READ;
                             initial_dqs <= 1;
                             dqs_start_index_repeat <= 0;
@@ -2564,14 +2637,14 @@ module ddr3_controller #(
                         end                
                         else begin
                             o_phy_bitslip[lane] <= 1;
-                            train_delay <= 3;
+                            train_delay <= 5;
                         end        
                       end
                       
             MPR_READ: if(delay_before_read_data == 0) begin //align the incoming DQS during reads to the controller clock 
                              //issue_read_command = 1;
                              /* verilator lint_off WIDTH */
-                             delay_before_read_data <= READ_DELAY + 1 + 2 + 1 - 1; ///NOTE TO SELF: why these numbers? 1=issue command delay (OSERDES delay), 2 =  ISERDES delay 
+                             delay_before_read_data <= READ_DELAY + 1 + 2 + 1; ///+1 cycle matches pipelined cur_dqs_q register stage
                              /* verilator lint_on WIDTH */
                              state_calibrate <= COLLECT_DQS;
                              dqs_count_repeat <= 0;
@@ -2583,10 +2656,12 @@ module ddr3_controller #(
                         // NOTE TO SELF: WHY DQS IS DIVIDED PER LANE BUT DQ IS PER BURST ???? 
                         // dqs_store stores the 8 DQS (8 bursts) for a given lane but since the DQS might be shifted at next ddr3 clk cycles (due to trace delays), we must store the
                         // 8 DQS multiple times (dictated by STORED_DQS_SIZE)
-                        dqs_store <= {i_phy_iserdes_dqs[serdes_ratio*2*lane +: 8], dqs_store[(STORED_DQS_SIZE*8-1):8]}; 
+                        dqs_store <= {cur_dqs_q, dqs_store[(STORED_DQS_SIZE*8-1):8]};
+                        dqs_scan_sr <= {cur_dqs_q, dqs_store[(STORED_DQS_SIZE*8-1):8]};
                         dqs_count_repeat <= dqs_count_repeat + 1;
                         if(dqs_count_repeat == STORED_DQS_SIZE - 1) begin
                             state_calibrate <= ANALYZE_DQS;
+                            dqs_scan_eval_q <= 1'b0;
                             // store the previous value of dqs_start_index, if the ANALYZE_DQS is repeated then the dqs_start_index
                             // should be the same as the previous value, else the previous (or current one) has a glitch causing 
                             // a different dqs_start_index 
@@ -2620,58 +2695,66 @@ module ddr3_controller #(
                         end
                       end
                         // find the bit where the DQS starts to be issued (by finding when the pattern 10'b01_01_01_01_00 starts)
-         ANALYZE_DQS: if(dqs_store[dqs_start_index +: 10] == 10'b01_01_01_01_00) begin
-                         //increase dqs_start_index_repeat when index is the same as before   
-                        dqs_start_index_repeat <= (dqs_start_index == dqs_start_index_stored)? dqs_start_index_repeat + 1: 0;   
-                         //the same dqs_start_index_repeat appeared REPEAT_DQS_ANALYZE times in a row, thus we can trust the value we got is accurate and not affected by glitch
-                         if(dqs_start_index_repeat == REPEAT_DQS_ANALYZE) begin
-                             // since we already know the starting bit when the dqs (and dq since they are aligned) will come,
-                             // we will now start calibrating the IDELAY for dqs and dq (via CALIBRATE_DQS). 
-                             // high initial_dqs is the time when the IDELAY of dqs and dq is not yet calibrated so we zero this starting now
-                            initial_dqs <= 0; 
-                            dqs_start_index_repeat <= 0;
-                            state_calibrate <= CALIBRATE_DQS;
-                            `ifdef UART_DEBUG_READ_LEVEL
-                                uart_start_send <= 1'b1;
-                                uart_text <= {"state=ANALYZE_DQS, REPEAT_DQS_ANALYZE == dqs_start_index_repeat:",hex_to_ascii(dqs_start_index_repeat),
-                                    ", final dqs_start_index=0x", hex_to_ascii(dqs_start_index[5:4]), hex_to_ascii(dqs_start_index[3:0]), 8'h0a};
-                                state_calibrate <= WAIT_UART;
-                                state_calibrate_next <= CALIBRATE_DQS;
-                            `endif
-                         end
-                        else begin
-                            state_calibrate <= MPR_READ;
-                            `ifdef UART_DEBUG_READ_LEVEL
-                                uart_start_send <= 1'b1;
-                                uart_text <= {"state=ANALYZE_DQS, REPEAT_DQS_ANALYZE != dqs_start_index_repeat:", hex_to_ascii(dqs_start_index_repeat),
-                                    ", final dqs_start_index=0x", hex_to_ascii(dqs_start_index[5:4]), hex_to_ascii(dqs_start_index[3:0]), 8'h0a};
-                                state_calibrate <= WAIT_UART;
-                                state_calibrate_next <= MPR_READ;
-                            `endif
-                        end
-                      end 
+         ANALYZE_DQS: if(!dqs_scan_eval_q) begin
+                          dqs_scan_match_q <= (dqs_scan_sr[9:0] == 10'b01_01_01_01_00);
+                          dqs_scan_eval_q  <= 1'b1;
+                      end
                       else begin
-                        if(dqs_start_index == (STORED_DQS_SIZE*8-1) ) begin //if we reached end then most likely we hit a glitch where 01_01_01_01_00 is muddied
-                            o_phy_idelay_data_ld[lane] <= 1;
-                            o_phy_idelay_dqs_ld[lane] <= 1;
-                            state_calibrate <= MPR_READ;
-                            delay_before_read_data <= 10; //wait for sometime to make sure idelay load settles
-                            `ifdef UART_DEBUG_READ_LEVEL
-                                uart_start_send <= 1'b1;
-                                uart_text <= {"state=ANALYZE_DQS, Glitch: Reached End", 8'h0a,"----------------------",8'h0a,8'h0a};
-                                state_calibrate <= WAIT_UART;
-                                state_calibrate_next <= MPR_READ;
-                            `endif
-                        end
-                        else begin
-                            dqs_start_index <= dqs_start_index + 1;
-                            `ifdef UART_DEBUG_READ_LEVEL
-                                uart_start_send <= 1'b1;
-                                uart_text <= {"state=ANALYZE_DQS, dqs_start_index=0x", hex_to_ascii(dqs_start_index[5:4]), hex_to_ascii(dqs_start_index[3:0]), 8'h0a};
-                                state_calibrate <= WAIT_UART;
-                                state_calibrate_next <= ANALYZE_DQS;
-                            `endif
-                        end
+                          dqs_scan_eval_q <= 1'b0;
+                          if(dqs_scan_match_q) begin
+                              //increase dqs_start_index_repeat when index is the same as before
+                              dqs_start_index_repeat <= (dqs_start_index == dqs_start_index_stored)? dqs_start_index_repeat + 1: 0;
+                              //the same dqs_start_index_repeat appeared REPEAT_DQS_ANALYZE times in a row, thus we can trust the value we got is accurate and not affected by glitch
+                              if(dqs_start_index_repeat == REPEAT_DQS_ANALYZE) begin
+                                  // since we already know the starting bit when the dqs (and dq since they are aligned) will come,
+                                  // we will now start calibrating the IDELAY for dqs and dq (via CALIBRATE_DQS).
+                                  // high initial_dqs is the time when the IDELAY of dqs and dq is not yet calibrated so we zero this starting now
+                                  initial_dqs <= 0;
+                                  dqs_start_index_repeat <= 0;
+                                  state_calibrate <= CALIBRATE_DQS;
+                                  `ifdef UART_DEBUG_READ_LEVEL
+                                      uart_start_send <= 1'b1;
+                                      uart_text <= {"state=ANALYZE_DQS, REPEAT_DQS_ANALYZE == dqs_start_index_repeat:",hex_to_ascii(dqs_start_index_repeat),
+                                          ", final dqs_start_index=0x", hex_to_ascii(dqs_start_index[5:4]), hex_to_ascii(dqs_start_index[3:0]), 8'h0a};
+                                      state_calibrate <= WAIT_UART;
+                                      state_calibrate_next <= CALIBRATE_DQS;
+                                  `endif
+                              end
+                              else begin
+                                  state_calibrate <= MPR_READ;
+                                  `ifdef UART_DEBUG_READ_LEVEL
+                                      uart_start_send <= 1'b1;
+                                      uart_text <= {"state=ANALYZE_DQS, REPEAT_DQS_ANALYZE != dqs_start_index_repeat:", hex_to_ascii(dqs_start_index_repeat),
+                                          ", final dqs_start_index=0x", hex_to_ascii(dqs_start_index[5:4]), hex_to_ascii(dqs_start_index[3:0]), 8'h0a};
+                                      state_calibrate <= WAIT_UART;
+                                      state_calibrate_next <= MPR_READ;
+                                  `endif
+                              end
+                          end
+                          else begin
+                              if(dqs_start_index == (STORED_DQS_SIZE*8-1) ) begin //if we reached end then most likely we hit a glitch where 01_01_01_01_00 is muddied
+                                  o_phy_idelay_data_ld[lane] <= 1;
+                                  o_phy_idelay_dqs_ld[lane] <= 1;
+                                  state_calibrate <= MPR_READ;
+                                  delay_before_read_data <= 10; //wait for sometime to make sure idelay load settles
+                                  `ifdef UART_DEBUG_READ_LEVEL
+                                      uart_start_send <= 1'b1;
+                                      uart_text <= {"state=ANALYZE_DQS, Glitch: Reached End", 8'h0a,"----------------------",8'h0a,8'h0a};
+                                      state_calibrate <= WAIT_UART;
+                                      state_calibrate_next <= MPR_READ;
+                                  `endif
+                              end
+                              else begin
+                                  dqs_start_index <= dqs_start_index + 1;
+                                  dqs_scan_sr <= (dqs_scan_sr >> 1);
+                                  `ifdef UART_DEBUG_READ_LEVEL
+                                      uart_start_send <= 1'b1;
+                                      uart_text <= {"state=ANALYZE_DQS, dqs_start_index=0x", hex_to_ascii(dqs_start_index[5:4]), hex_to_ascii(dqs_start_index[3:0]), 8'h0a};
+                                      state_calibrate <= WAIT_UART;
+                                      state_calibrate_next <= ANALYZE_DQS;
+                                  `endif
+                              end
+                          end
                       end
                         // check if the index when the dqs starts is the same as the target index which is aligned to the ddr3_clk
                         // dqs_target_index is the next odd number to dqs_start_index BEFORE IDELAY CALIBRATION. We will increase the IDELAY
@@ -2688,6 +2771,7 @@ module ddr3_controller #(
                             // expected bitslip arrangement of  8'b0111_1000 will not be followed anymore, so here we form the bitslip
                             // arrangement pattern so incoming dqs (and thus DQ) is arranged in the proper way (first bute firs, last byte last)
                             state_calibrate <= BITSLIP_DQS_TRAIN_2;
+                            train_delay <= 3;
                             `ifdef UART_DEBUG_READ_LEVEL
                                 uart_start_send <= 1'b1;
                                 uart_text <= {8'h0a,"state=CALIBRATE_DQS, REACHED dqs_target_index=0x", hex_to_ascii(dqs_target_index[5:4]), 
@@ -2720,7 +2804,7 @@ module ddr3_controller #(
                         // expected bitslip arrangement of  8'b0111_1000 will not be followed anymore, so here the bitslip
                         // is re-arranged
   BITSLIP_DQS_TRAIN_2: if(train_delay == 0) begin //train again the ISERDES to capture the DQ correctly
-                            if(i_phy_iserdes_bitslip_reference[lane*serdes_ratio*2 +: 8] == dqs_bitslip_arrangement[7:0]) begin
+                            if(cur_bsref_q == dqs_bitslip_arrangement[7:0]) begin
                                 /* verilator lint_off WIDTH */
                                 // this is the end of training and calibration for a single lane, so proceed to next lane
                                 if(lane == LANES - 1) begin
@@ -2742,6 +2826,7 @@ module ddr3_controller #(
                                  end
                                  else begin
                                      lane <= lane + 1;
+                                     train_delay <= 3;
                                      state_calibrate <= BITSLIP_DQS_TRAIN_1;// current lane is done so go back to BITSLIP_DQS_TRAIN_1 to train next lane
                                      `ifdef UART_DEBUG_READ_LEVEL
                                         uart_start_send <= 1'b1;
@@ -2758,7 +2843,7 @@ module ddr3_controller #(
                             end
                             else begin
                                 o_phy_bitslip[lane] <= 1;
-                                train_delay <= 3;
+                                train_delay <= 5;
                             end
                        end
                 // CONTINUE COMMENT HERE  (once blog is done)                
@@ -2850,31 +2935,12 @@ module ddr3_controller #(
                             end
                         end
                             
-        ISSUE_WRITE_1: if(instruction_address == 22 && !o_wb_stall_calib) begin
+        ISSUE_WRITE_1: if(instruction_address == 22 && !o_wb_stall_bist_fsm_q) begin
                         calib_stb <= 1;//actual request flag
-                        calib_aux <= 0; //AUX ID to determine later if ACK is for read or write
-                        calib_sel <= {wb_sel_bits{1'b1}};
-                        calib_we <= 1; //write-enable
-                        calib_addr <= 0;
-                        //                burst_7          burst_6         burst_5         burst_4         burst_3         burst_2         burst_1         burst_0
-                        calib_data <= { {LANES{8'h91}}, {LANES{8'h77}}, {LANES{8'h29}}, {LANES{8'h8c}}, {LANES{8'hd0}}, {LANES{8'had}}, {LANES{8'h51}}, {LANES{8'hc1}} }; 
-                        // write to address 0 is a burst of 8 writes, where all lanes has same data written:  64'h9177298cd0ad51c1
-                        // Example for LANES of 2, DQ of 8: the 128 bits (8 bursts * 2 lanes/burst * 8bits/lane) are 8 bursts with 8 bytes each:
-                        // { burst_7, burst_6, burst_5, burst_4, burst_3, burst_2, burst_1, burst_0 } OR:
-                        // { { {burst7_lane1} , {burst7_lane0} } , { {burst6_lane1} , {burst6_lane0} } , { {burst5_lane1} , {burst5_lane0} } 
-                        // , { {burst4_lane1} , {burst4_lane0} } , { {burst3_lane1} , {burst3_lane0} } , { {burst2_lane1} , {burst2_lane0} } 
-                        // , { {burst1_lane1} , {burst1_lane0} } , { {burst0_lane1} , {burst0_lane0} } }
                         state_calibrate <= ISSUE_WRITE_2;
                        end    
         ISSUE_WRITE_2: begin
                         calib_stb <= 1;//actual request flag
-                        calib_aux <= 0; //AUX ID to determine later if ACK is for read or write
-                        calib_sel <= {wb_sel_bits{1'b1}};
-                        calib_we <= 1; //write-enable
-                        calib_addr <= 1;
-                        //                burst_7          burst_6         burst_5         burst_4         burst_3         burst_2         burst_1         burst_0
-                        calib_data <= { {LANES{8'h80}}, {LANES{8'hdb}}, {LANES{8'hcf}}, {LANES{8'hd2}}, {LANES{8'h75}}, {LANES{8'hf1}}, {LANES{8'h2c}}, {LANES{8'h3d}} };
-                        // write to address 1 is also a burst of 8 writes, where all lanes has same data written:  128'h80dbcfd275f12c3d
                         state_calibrate <= ISSUE_READ;
                         `ifdef UART_DEBUG_ALIGN // add this so that read is far from write (making sure i_phy_iserdes_data does not mistake the read back from write data)
                             uart_start_send <= 1'b1;
@@ -2883,18 +2949,8 @@ module ddr3_controller #(
                             state_calibrate_next <= ISSUE_READ;
                         `endif
                        end   
-                // NOTE: WHY THERE ARE TWO ISSUE_WRITE
-                // address 0 and 1 is written with a deterministic data, if the DQ trace has long delay (relative to command line) then the data will be delayed 
-                // compared to the write command. Thus the data aligned to the write command for address 0 MIGHT START AT MIDDLE OF EXPECTED OUTPUT
-                // DATA (64'h9177298cd0ad51c1) e.g. the data written might be 64'h[2c3d][9177298cd0ad] where the data written starts
-                // at burst 2 (burst 0 and burst 1 are cut-off since each burst uses 1 ddr3_clk cycle)
-                // Note here that if DQ and DQS sa same delay, then we know the DQS will always be aligned with DQ data 
-                
         ISSUE_READ: begin
                         calib_stb <= 1;//actual request flag
-                        calib_aux <= 1; //AUX ID to determine later if ACK is for read or write
-                        calib_we <= 0; //write-enable
-                        calib_addr <= 0;
                         state_calibrate <= READ_DATA;
                       end   
                       
@@ -3015,7 +3071,7 @@ ANALYZE_DATA_LOW_FREQ: if(DLL_OFF) begin // read_data_store should have the expe
                         // e.g. LANE={burst7, burst6, burst5, burst4, burst3, burst2, burst1, burst0} then with 1 ddr3 cycle delay between DQ and command 
                         // burst0 will not be written but only starting on burst1
                         // if lane_write_dq_late is already set to 1 for this lane, then current lane should already be fixed without changing the data_start_index
-        ANALYZE_DATA:   if(prep_done[1]) begin
+        ANALYZE_DATA:   if(prep_done[2]) begin
                             if(write_pattern_matches) begin   
                                 /* verilator lint_off WIDTH */
                                 if(lane == LANES - 1) begin
@@ -3097,15 +3153,13 @@ ANALYZE_DATA_LOW_FREQ: if(DLL_OFF) begin // read_data_store should have the expe
                             end     
                         end
                         else begin
-                            prep_done <= {prep_done[0],1'b1};
+                            prep_done <= {prep_done[2:0],1'b1};
                         end
 
                       // check when the 4 MSB of write_pattern {d0ad51c1} starts on read_lane_data (read_lane_data is just the concatenation of read_data_store of a specific lane)
                       // assumption here read_lane_data ~= 298cd0ad51c1XXXX is written: either because we write too late (thus we need to delay outgoing stage2_data) OR we read too early (thus we need to calibrate incoming iserdes_dq)
- CHECK_STARTING_DATA: if(prep_done[1]) begin
-                            /* verilator lint_off WIDTHTRUNC */
-                            if(read_lane_data_shifted == write_pattern[0 +: 32]) begin
-                            /* verilator lint_on WIDTHTRUNC */
+ CHECK_STARTING_DATA: if(prep_done[3]) begin
+                            if(start_data_matches) begin
                                 // first assumption: controller DQ is late WHEN WRITING(THUS WE NEED TO CALIBRATE data_start_index of outgoing stage2_data)
                                 if(!lane_write_dq_late[lane]) begin // lane_write_dq_late is not  yet set so we know this first assunmption is not yet tested
                                     state_calibrate <= ISSUE_WRITE_1; // start writing again (the next write should fix the late DQ for this current lane)
@@ -3122,6 +3176,7 @@ ANALYZE_DATA_LOW_FREQ: if(DLL_OFF) begin // read_data_store should have the expe
                                 else begin 
                                     lane_read_dq_early[lane] <= 1'b1; // set to 1 to see later what lanes has this problem
                                     state_calibrate <= BITSLIP_DQS_TRAIN_3;
+                                    train_delay <= 3;
                                     added_read_pipe[lane] <= |({ {( 4 - ($clog2(STORED_DQS_SIZE*8) - (3+1)) ){1'b0}} , dq_target_index[lane][$clog2(STORED_DQS_SIZE*8)-1:(3+1)] } 
                                                                 + { 3'b0 , (dq_target_index[lane][3:0] >= (5+8)) })? 'd1 : 'd0; // added_read_pipe can just be 1 or 0
                                     dqs_bitslip_arrangement <= 16'b0011_1100_0011_1100 >> dq_target_index[lane][2:0];
@@ -3164,29 +3219,23 @@ ANALYZE_DATA_LOW_FREQ: if(DLL_OFF) begin // read_data_store should have the expe
                             end
                         end
                     else begin
-                        prep_done <= {prep_done[0],1'b1};
+                        prep_done <= {prep_done[2:0],1'b1};
                     end
       
 BITSLIP_DQS_TRAIN_3: if(train_delay == 0) begin //train again the ISERDES to capture the DQ correctly
-                        if(i_phy_iserdes_bitslip_reference[lane*serdes_ratio*2 +: 8] == dqs_bitslip_arrangement[7:0]) begin
+                        if(cur_bsref_q == dqs_bitslip_arrangement[7:0]) begin
                              state_calibrate <= ISSUE_WRITE_1; //finished bitslip calibration so we can now issue again new write and then read 
                              added_read_pipe_max <= added_read_pipe_max > added_read_pipe[lane]? added_read_pipe_max:added_read_pipe[lane];
                         end
                         else begin
                             o_phy_bitslip[lane] <= 1;
-                            train_delay <= 3;
+                            train_delay <= 5;
                         end
                      end
                                    
-       BURST_WRITE: if(!o_wb_stall_calib) begin // Test 1: Burst write (per byte write to test datamask feature), then burst read
+       BURST_WRITE: if(!o_wb_stall_bist_fsm_q) begin // Test 1: Burst write (per byte write to test datamask feature), then burst read
                             calib_stb <= 1'b1; 
-                            calib_aux <= 2; // write
                             if(BIST_TEST_DATAMASK && TDQS == 0 && ECC_ENABLE == 0) begin //Test datamask by writing 1 byte at a time
-                                calib_sel <= 1 << write_by_byte_counter;
-                                calib_we <= 1; 
-                                calib_addr <= write_test_address_counter;
-                                calib_data <= {wb_sel_bits{8'haa}}; // set the rest (masked) to aa
-                                calib_data[8*write_by_byte_counter +: 8] <= calib_data_randomized[8*write_by_byte_counter +: 8]; 
                                 if(write_by_byte_counter == {$clog2(wb_sel_bits){1'b1}}) begin
                                     write_test_address_counter <= write_test_address_counter + 1;  
                                         /* verilator lint_off WIDTHEXPAND */
@@ -3207,10 +3256,6 @@ BITSLIP_DQS_TRAIN_3: if(train_delay == 0) begin //train again the ISERDES to cap
                                 write_by_byte_counter <= write_by_byte_counter + 1;
                            end
                            else begin // Straight burst to all bytes (all datamask on)
-                                calib_sel <= {wb_sel_bits{1'b1}};
-                                calib_we <= 1; 
-                                calib_addr <= write_test_address_counter;
-                                calib_data <= calib_data_randomized;
                                 write_test_address_counter <= write_test_address_counter + 1; 
                                     /* verilator lint_off WIDTHEXPAND */
                                 if( write_test_address_counter == { {2{BIST_MODE[1]}} , {(wb_addr_bits_sim-2){1'b1}} } ) begin //MUST END AT ODD NUMBER
@@ -3229,11 +3274,8 @@ BITSLIP_DQS_TRAIN_3: if(train_delay == 0) begin //train again the ISERDES to cap
                            end
                      end
                    
-         BURST_READ: if(!o_wb_stall_calib) begin
+         BURST_READ: if(!o_wb_stall_bist_fsm_q) begin
                             calib_stb <= 1'b1;
-                            calib_aux <= 3; // read
-                            calib_we <= 0; 
-                            calib_addr <= read_test_address_counter;
                             read_test_address_counter <=  read_test_address_counter + 1; 
                                 /* verilator lint_off WIDTHEXPAND */
                             if( read_test_address_counter == { {2{BIST_MODE[1]}} , {(wb_addr_bits_sim-2){1'b1}} } ) begin //MUST END AT ODD NUMBER
@@ -3251,17 +3293,8 @@ BITSLIP_DQS_TRAIN_3: if(train_delay == 0) begin //train again the ISERDES to cap
                             end  
                        end
                        
-        RANDOM_WRITE: if(!o_wb_stall_calib) begin // Test 2: Random write (increments row address to force precharge-act-r/w) then random read
+        RANDOM_WRITE: if(!o_wb_stall_bist_fsm_q) begin // Test 2: Random write (increments row address to force precharge-act-r/w) then random read
                             calib_stb <= 1'b1; 
-                            calib_aux <= 2; // write
-                            calib_sel <= {wb_sel_bits{1'b1}};
-                            calib_we <= 1; 
-                            // swap row <-> bank,col so that an increment on write_test_address_counter would mean an increment on ROW (rather than on column or bank thus forcing PRE-ACT)
-                            calib_addr[ (ROW_BITS + BA_BITS + COL_BITS- $clog2(serdes_ratio*2) - 1 + DUAL_RANK_DIMM) : (BA_BITS + COL_BITS- $clog2(serdes_ratio*2) + DUAL_RANK_DIMM) ]
-                                       <= write_test_address_counter[ROW_BITS-1:0]; // store row
-                            calib_addr[(BA_BITS + COL_BITS- $clog2(serdes_ratio*2) - 1 + DUAL_RANK_DIMM) : 0] 
-                                       <= write_test_address_counter[wb_addr_bits-1:ROW_BITS]; // store bank + col
-                            calib_data <= calib_data_randomized;
                             write_test_address_counter <= write_test_address_counter + 1; 
                                 /* verilator lint_off WIDTHEXPAND */
                             if( write_test_address_counter == { 1'b1, BIST_MODE[1] , {(wb_addr_bits_sim-2){1'b1}} } ) begin //MUST END AT ODD NUMBER since ALTERNATE_WRITE_READ must start at even
@@ -3279,15 +3312,8 @@ BITSLIP_DQS_TRAIN_3: if(train_delay == 0) begin //train again the ISERDES to cap
                             end
                       end
                     
-        RANDOM_READ: if(!o_wb_stall_calib) begin
+        RANDOM_READ: if(!o_wb_stall_bist_fsm_q) begin
                         calib_stb <= 1'b1;
-                        calib_aux <= 3; // read
-                        calib_we <= 0;
-                        // swap row <-> bank,col so that an increment on write_test_address_counter would mean an increment on ROW (rather than on column or bank thus forcing PRE-ACT)
-                        calib_addr[ (ROW_BITS + BA_BITS + COL_BITS- $clog2(serdes_ratio*2) - 1 + DUAL_RANK_DIMM) : (BA_BITS + COL_BITS- $clog2(serdes_ratio*2) + DUAL_RANK_DIMM) ]
-                                       <= read_test_address_counter[ROW_BITS-1:0]; // row
-                        calib_addr[(BA_BITS + COL_BITS- $clog2(serdes_ratio*2) - 1 + DUAL_RANK_DIMM) : 0] 
-                                       <= read_test_address_counter[wb_addr_bits-1:ROW_BITS]; // bank + col
                         read_test_address_counter <=  read_test_address_counter + 1;  
                             /* verilator lint_off WIDTHEXPAND */
                         if( read_test_address_counter == { 1'b1 , BIST_MODE[1], {(wb_addr_bits_sim-2){1'b1}} }) begin //MUST END AT ODD NUMBER since ALTERNATE_WRITE_READ must start at even
@@ -3305,13 +3331,8 @@ BITSLIP_DQS_TRAIN_3: if(train_delay == 0) begin //train again the ISERDES to cap
                         end
                      end
                      
-ALTERNATE_WRITE_READ: if(!o_wb_stall_calib) begin
+ALTERNATE_WRITE_READ: if(!o_wb_stall_bist_fsm_q) begin
                         calib_stb <= 1'b1;
-                        calib_aux <= 2 + (calib_we? 1:0); //2 (write), 3 (read)
-                        calib_sel <= {wb_sel_bits{1'b1}};
-                        calib_we <= !calib_we; // alternating write-read
-                        calib_addr <= write_test_address_counter; 
-                        calib_data <= calib_data_randomized;
                         if(calib_we) begin // if current operation is write, then dont increment address since we will read the same address next
                             write_test_address_counter <= write_test_address_counter + 1;  
                         end
@@ -3382,12 +3403,19 @@ ALTERNATE_WRITE_READ: if(!o_wb_stall_calib) begin
         `ifdef FORMAL_COVER
             state_calibrate <= DONE_CALIBRATE;
         `endif
-            read_lane_data <= {read_data_store[((DQ_BITS*LANES)*7 + ({29'd0, lane}<<3)) +: 8], read_data_store[((DQ_BITS*LANES)*6 + ({29'd0, lane}<<3)) +: 8],
-                        read_data_store[((DQ_BITS*LANES)*5 + ({29'd0, lane}<<3)) +: 8], read_data_store[((DQ_BITS*LANES)*4 + ({29'd0, lane}<<3)) +: 8], read_data_store[((DQ_BITS*LANES)*3 + ({29'd0, lane}<<3)) +: 8],
-                        read_data_store[((DQ_BITS*LANES)*2 + ({29'd0, lane}<<3)) +: 8],read_data_store[((DQ_BITS*LANES)*1 + ({29'd0, lane}<<3)) +: 8],read_data_store[((DQ_BITS*LANES)*0 + ({29'd0, lane}<<3)) +: 8] };
-            write_pattern_lane <= write_pattern[ (lane_write_dq_late[lane]? 0 : data_start_index[lane])  +: 64];
-            read_lane_data_shifted <= read_lane_data[start_index_check +: 32];
+            lane_mux_b0_q <= lane;
+            lane_mux_b1_q <= lane;
+            lane_mux_b2_q <= lane;
+            lane_mux_b3_q <= lane;
+            wp_byte_sel_q <= lane_write_dq_late[lane] ? 4'd0 : data_start_index[lane][6:3];
+            start_idx_chk_q <= start_index_check[5:0];
+            read_lane_data <= {read_data_store[((DQ_BITS*LANES)*7 + ({29'd0, lane_mux_b3_q}<<3)) +: 8], read_data_store[((DQ_BITS*LANES)*6 + ({29'd0, lane_mux_b3_q}<<3)) +: 8],
+                        read_data_store[((DQ_BITS*LANES)*5 + ({29'd0, lane_mux_b2_q}<<3)) +: 8], read_data_store[((DQ_BITS*LANES)*4 + ({29'd0, lane_mux_b2_q}<<3)) +: 8], read_data_store[((DQ_BITS*LANES)*3 + ({29'd0, lane_mux_b1_q}<<3)) +: 8],
+                        read_data_store[((DQ_BITS*LANES)*2 + ({29'd0, lane_mux_b1_q}<<3)) +: 8], read_data_store[((DQ_BITS*LANES)*1 + ({29'd0, lane_mux_b0_q}<<3)) +: 8], read_data_store[((DQ_BITS*LANES)*0 + ({29'd0, lane_mux_b0_q}<<3)) +: 8] };
+            write_pattern_lane <= write_pattern[{wp_byte_sel_q, 3'b000} +: 64];
+            read_lane_data_shifted <= read_lane_data[{start_idx_chk_q[5:3], 3'b000} +: 32];
             write_pattern_matches <= write_pattern_lane == read_lane_data;
+            start_data_matches <= (read_lane_data_shifted == write_pattern[0 +: 32]);
 
              //halfway value has been reached (illegal) and will go back to zero at next load
              if(odelay_data_cntvaluein[lane] == 15) begin
@@ -3438,6 +3466,119 @@ ALTERNATE_WRITE_READ: if(!o_wb_stall_calib) begin
             `endif
         end
     end    
+
+    // Isolated Block A: calib_addr/we/aux (low-fanout 2-LUT CE cone)
+    wire calib_bist_rw_st = (state_calibrate == BURST_WRITE)
+                         || (state_calibrate == BURST_READ)
+                         || (state_calibrate == RANDOM_WRITE)
+                         || (state_calibrate == RANDOM_READ)
+                         || (state_calibrate == ALTERNATE_WRITE_READ);
+    (* keep = "true", KEEP = "TRUE", dont_touch = "true" *) wire calib_addr_ce =
+        ((state_calibrate == ISSUE_WRITE_1) && (instruction_address == 22) && !o_wb_stall_bist_fsm_q)
+        || (state_calibrate == ISSUE_WRITE_2)
+        || (state_calibrate == ISSUE_READ)
+        || (calib_bist_rw_st && !o_wb_stall_bist_fsm_q);
+
+    always @(posedge i_controller_clk) begin
+        if(sync_rst_controller) begin
+            calib_aux <= 0;
+            calib_we <= 0;
+            calib_addr <= 0;
+        end
+        else if(calib_addr_ce) begin
+            case(state_calibrate)
+                ISSUE_WRITE_1: begin
+                    calib_aux <= 0;
+                    calib_we <= 1'b1;
+                    calib_addr <= 0;
+                end
+                ISSUE_WRITE_2: begin
+                    calib_aux <= 0;
+                    calib_we <= 1'b1;
+                    calib_addr <= 1;
+                end
+                ISSUE_READ: begin
+                    calib_aux <= 1;
+                    calib_we <= 1'b0;
+                    calib_addr <= 0;
+                end
+                BURST_WRITE: begin
+                    calib_aux <= 2;
+                    calib_we <= 1'b1;
+                    calib_addr <= write_test_address_counter;
+                end
+                BURST_READ: begin
+                    calib_aux <= 3;
+                    calib_we <= 1'b0;
+                    calib_addr <= read_test_address_counter;
+                end
+                RANDOM_WRITE: begin
+                    calib_aux <= 2;
+                    calib_we <= 1'b1;
+                    calib_addr[ (ROW_BITS + BA_BITS + COL_BITS- $clog2(serdes_ratio*2) - 1 + DUAL_RANK_DIMM) : (BA_BITS + COL_BITS- $clog2(serdes_ratio*2) + DUAL_RANK_DIMM) ]
+                               <= write_test_address_counter[ROW_BITS-1:0];
+                    calib_addr[(BA_BITS + COL_BITS- $clog2(serdes_ratio*2) - 1 + DUAL_RANK_DIMM) : 0]
+                               <= write_test_address_counter[wb_addr_bits-1:ROW_BITS];
+                end
+                RANDOM_READ: begin
+                    calib_aux <= 3;
+                    calib_we <= 1'b0;
+                    calib_addr[ (ROW_BITS + BA_BITS + COL_BITS- $clog2(serdes_ratio*2) - 1 + DUAL_RANK_DIMM) : (BA_BITS + COL_BITS- $clog2(serdes_ratio*2) + DUAL_RANK_DIMM) ]
+                               <= read_test_address_counter[ROW_BITS-1:0];
+                    calib_addr[(BA_BITS + COL_BITS- $clog2(serdes_ratio*2) - 1 + DUAL_RANK_DIMM) : 0]
+                               <= read_test_address_counter[wb_addr_bits-1:ROW_BITS];
+                end
+                default: begin // ALTERNATE_WRITE_READ (only remaining reachable state under calib_addr_ce)
+                    calib_aux <= 2 + (calib_we ? 1 : 0);
+                    calib_we <= !calib_we;
+                    calib_addr <= write_test_address_counter;
+                end
+            endcase
+        end
+    end
+
+    // Isolated Block B: calib_data/sel (isolated from calib_addr and stage1 CE cones)
+    wire calib_bist_wr_st = (state_calibrate == BURST_WRITE)
+                         || (state_calibrate == RANDOM_WRITE)
+                         || (state_calibrate == ALTERNATE_WRITE_READ);
+    (* keep = "true", KEEP = "TRUE", dont_touch = "true" *) wire calib_data_ce =
+        ((state_calibrate == ISSUE_WRITE_1) && (instruction_address == 22) && !o_wb_stall_bist_data_q)
+        || (state_calibrate == ISSUE_WRITE_2)
+        || (calib_bist_wr_st && !o_wb_stall_bist_data_q);
+
+    always @(posedge i_controller_clk) begin
+        if(sync_rst_controller) begin
+            calib_sel <= 0;
+            calib_data <= 0;
+        end
+        else if(calib_data_ce) begin
+            case(state_calibrate)
+                ISSUE_WRITE_1: begin
+                    calib_sel <= {wb_sel_bits{1'b1}};
+                    calib_data <= { {LANES{8'h91}}, {LANES{8'h77}}, {LANES{8'h29}}, {LANES{8'h8c}}, {LANES{8'hd0}}, {LANES{8'had}}, {LANES{8'h51}}, {LANES{8'hc1}} };
+                end
+                ISSUE_WRITE_2: begin
+                    calib_sel <= {wb_sel_bits{1'b1}};
+                    calib_data <= { {LANES{8'h80}}, {LANES{8'hdb}}, {LANES{8'hcf}}, {LANES{8'hd2}}, {LANES{8'h75}}, {LANES{8'hf1}}, {LANES{8'h2c}}, {LANES{8'h3d}} };
+                end
+                BURST_WRITE: begin
+                    if(BIST_TEST_DATAMASK && TDQS == 0 && ECC_ENABLE == 0) begin
+                        calib_sel <= 1 << write_by_byte_counter;
+                        calib_data <= {wb_sel_bits{8'haa}};
+                        calib_data[8*write_by_byte_counter +: 8] <= calib_data_randomized[8*write_by_byte_counter +: 8];
+                    end
+                    else begin
+                        calib_sel <= {wb_sel_bits{1'b1}};
+                        calib_data <= calib_data_randomized;
+                    end
+                end
+                default: begin // RANDOM_WRITE, ALTERNATE_WRITE_READ (only remaining reachable states under calib_data_ce)
+                    calib_sel <= {wb_sel_bits{1'b1}};
+                    calib_data <= calib_data_randomized;
+                end
+            endcase
+        end
+    end
 
     //------------------------------------- START OF UART SERIALIZER----------------------------------------------------------------//
     `ifdef UART_DEBUG 
@@ -3578,10 +3719,10 @@ ALTERNATE_WRITE_READ: if(!o_wb_stall_calib) begin
     endgenerate
 
     assign issue_read_command = (state_calibrate == MPR_READ && delay_before_read_data == 0);
-    assign o_phy_odelay_data_cntvaluein = odelay_data_cntvaluein[lane]; 
-    assign o_phy_odelay_dqs_cntvaluein = odelay_dqs_cntvaluein[lane];
-    assign o_phy_idelay_data_cntvaluein = idelay_data_cntvaluein[lane];
-    assign o_phy_idelay_dqs_cntvaluein = idelay_dqs_cntvaluein[lane];
+    assign o_phy_odelay_data_cntvaluein = odelay_data_cntvaluein[lane_phy_cnt_q];
+    assign o_phy_odelay_dqs_cntvaluein = odelay_dqs_cntvaluein[lane_phy_cnt_q];
+    assign o_phy_idelay_data_cntvaluein = idelay_data_cntvaluein[lane_phy_cnt_q];
+    assign o_phy_idelay_dqs_cntvaluein = idelay_dqs_cntvaluein[lane_phy_cnt_q];
     assign dqs_target_index_value = dqs_start_index_stored[0]? dqs_start_index_stored + 2: dqs_start_index_stored + 1; // move to next odd (if 3 then 5, if 4 then 5)
      // To show why next odd number is needed: https://github.com/AngeloJacobo/UberDDR3/tree/b762c464f6526159c1d8c2e4ee039b4ae4e78dbd#per-lane-read-calibration
 
@@ -3632,46 +3773,57 @@ ALTERNATE_WRITE_READ: if(!o_wb_stall_calib) begin
         end
     endgenerate
 
+    reg bist_chk_valid_q = 1'b0;
+    reg [wb_sel_bits-1:0] bist_byte_eq_q = {wb_sel_bits{1'b1}};
+    reg [wb_data_bits-1:0] bist_got_q = {wb_data_bits{1'b0}};
+    reg [wb_data_bits-1:0] bist_exp_q = {wb_data_bits{1'b0}};
+    integer bist_b;
     always @(posedge i_controller_clk) begin
         if(sync_rst_controller) begin
             check_test_address_counter <= 0;
-            // correct_read_data <= 0; // dont reset so data is preserved when forced reset after wrong data
-            // wrong_read_data <= 0;
             reset_from_test <= 0;
+            bist_chk_valid_q <= 1'b0;
+            bist_byte_eq_q <= {wb_sel_bits{1'b1}};
         end
         else begin
             reset_from_test <= 0;
-            if(!final_calibration_done) begin          
-                if ( o_aux[2:0] == 3'd3 && o_wb_ack_uncalibrated ) begin //o_aux = 3 is for read from calibration
-                    if(o_wb_data == correct_data) begin
-                        correct_read_data <= correct_read_data + 1;
-                    end
-                    else begin
-                        wrong_read_data <= wrong_read_data + 1;
-                        wrong_data <= o_wb_data;
-                        expected_data <= correct_data;
-                        `ifdef UART_DEBUG
-                            state_calibrate_last <= state_calibrate;
-                            reset_from_test <= 1'b0; // dont reset when uart debugging
-                        `else
-                            reset_from_test <= !final_calibration_done; //reset controller when a wrong data is received (only when calibration is not yet done) AND UART_DEBUG is not defined
-                        `endif
-                    end
-                    /* verilator lint_off WIDTHEXPAND */
-                    check_test_address_counter <= check_test_address_counter + 1;
-                    if(check_test_address_counter == {(wb_addr_bits_sim){1'b1}}) begin // if last address, then jump back to zero
-                        check_test_address_counter <= {(wb_addr_bits){1'b0}};
-                    end
-                    /* verilator lint_on WIDTHEXPAND */
+            bist_chk_valid_q <= (!final_calibration_done) && (o_aux[2:0] == 3'd3) && o_wb_ack_uncalibrated;
+            if(!final_calibration_done && (o_aux[2:0] == 3'd3) && o_wb_ack_uncalibrated) begin
+                for(bist_b = 0; bist_b < wb_sel_bits; bist_b = bist_b + 1) begin
+                    bist_byte_eq_q[bist_b] <= (o_wb_data[8*bist_b +: 8] == correct_data[8*bist_b +: 8]);
+                end
+                bist_got_q <= o_wb_data;
+                bist_exp_q <= correct_data;
+                /* verilator lint_off WIDTHEXPAND */
+                check_test_address_counter <= check_test_address_counter + 1;
+                if(check_test_address_counter == {(wb_addr_bits_sim){1'b1}}) begin
+                    check_test_address_counter <= {(wb_addr_bits){1'b0}};
+                end
+                /* verilator lint_on WIDTHEXPAND */
+            end
+            if(bist_chk_valid_q && !final_calibration_done) begin
+                if(&bist_byte_eq_q) begin
+                    correct_read_data <= correct_read_data + 1;
+                end
+                else begin
+                    wrong_read_data <= wrong_read_data + 1;
+                    wrong_data <= bist_got_q;
+                    expected_data <= bist_exp_q;
+                    `ifdef UART_DEBUG
+                        state_calibrate_last <= state_calibrate;
+                        reset_from_test <= 1'b0;
+                    `else
+                        reset_from_test <= !final_calibration_done;
+                    `endif
                 end
             end
             if(repeat_test) begin
                 check_test_address_counter <= 0;
                 correct_read_data <= 0;
                 wrong_read_data <= 0;
+                bist_chk_valid_q <= 1'b0;
             end
         end
-
     end
     /*********************************************************************************************************************************************/
     
