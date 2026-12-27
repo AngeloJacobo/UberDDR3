@@ -3,7 +3,8 @@
 
 module ypcb_00338_1p1_ddr3 #(
     parameter integer BYTE_LANES = 8,
-    parameter integer DDR3_SPEED = 667
+    parameter integer DDR3_SPEED = 667,
+    parameter [0:0]   WRITE_DQS_180 = (DDR3_SPEED >= 800) ? 1'b1 : 1'b0
 ) (
     input  wire        clk50,
     input  wire        rst_n,
@@ -84,6 +85,9 @@ module ypcb_00338_1p1_ddr3 #(
         .BIST_TEST_DATAMASK(0),
         .ECC_ENABLE(0),
         .SPEED_BIN(1),
+`ifdef UBERDDR3_WRITE_DQS_180
+        .WRITE_DQS_180(WRITE_DQS_180),
+`endif
         .SDRAM_CAPACITY(4)
     ) ddr3_top_inst (
         .i_controller_clk(controller_clk),
