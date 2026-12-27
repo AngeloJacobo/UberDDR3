@@ -44,6 +44,7 @@ module ddr3_phy #(
                    USE_IO_TERMINATION = 0, //use IOBUF_DCIEN and IOBUFDS_DCIEN when 1
                    NO_IOSERDES_LOOPBACK = 1, // don't use IOSERDES loopback for bitslip training
     parameter      IODELAY_GRP = "DDR3-GROUP", // unique IODELAY_GROUP per controller channel
+    parameter[0:0] WRITE_DQS_180 = 1'b0, // 1 = shift write DQS rising edge +180 deg (+0.5 tCK) for HR-bank fly-by tDQSS centering
               // The next parameters act more like a localparam (since user does not have to set this manually) but was added here to simplify port declaration
     parameter serdes_ratio = 4, // this controller is fixed as a 4:1 memory controller (CONTROLLER_CLK_PERIOD/DDR3_CLK_PERIOD = 4)
               wb_data_bits = DQ_BITS*LANES*serdes_ratio*2,
@@ -142,7 +143,6 @@ module ddr3_phy #(
     (* KEEP = "TRUE", dont_touch = "true" *) reg [LANES-1:0] sync_rst_dqs_n = {LANES{1'b0}};
     (* KEEP = "TRUE", dont_touch = "true" *) reg             sync_rst_cmd_n = 1'b0;
     (* KEEP = "TRUE", dont_touch = "true" *) reg [LANES-1:0] bitslip_lane_n = {LANES{1'b0}};
-    wire[1:0] ddr3_clk_inverted; // CK output when ODELAY is not supported (from ODDRs)
     wire ddr3_clk;
     reg toggle_dqs_q; //past value of i_controller_toggle_dqs
     wire ddr3_clk_delayed;
@@ -449,27 +449,78 @@ module ddr3_phy #(
         end
     end
     else begin //ODELAY is not supported
+        // Generate DDR3_CK via dedicated OSERDESE2 clocked by un-inverted i_ddr3_clk (0 deg aligned
+        // with i_controller_clk per UG471) with D1..D8 = {0,1,0,1,0,1,0,1} (0 on posedge, 1 on negedge),
+        // eliminating CLB fabric LUT clock inversion and matching OSERDESE2_cmd silicon path delay.
+        `ifndef SIM_MODEL
+            OSERDESE2 #(
+        `else
+            OSERDESE2_model #(
+        `endif
+            .DATA_RATE_OQ("DDR"), // DDR, SDR
+            .DATA_RATE_TQ("SDR"), // DDR, SDR
+            .DATA_WIDTH(8), // Parallel data width (2-8,10,14)
+            .INIT_OQ(1'b0), // Initial value of OQ output (1'b0,1'b1)
+            .TRISTATE_WIDTH(1)
+        )
+        OSERDESE2_clk(
+            .OFB(), // 1-bit output: Feedback path for data
+            .OQ(ddr3_clk), // 1-bit output: Data path output
+            .CLK(i_ddr3_clk), // 1-bit input: High speed clock
+            .CLKDIV(i_controller_clk), // 1-bit input: Divided clock
+            // D1 - D8: 0 on rising edge of i_ddr3_clk, 1 on falling edge -> exact !i_ddr3_clk phase
+            .D1(1'b0),
+            .D2(1'b1),
+            .D3(1'b0),
+            .D4(1'b1),
+            .D5(1'b0),
+            .D6(1'b1),
+            .D7(1'b0),
+            .D8(1'b1),
+            .OCE(1'b1), // 1-bit input: Output data clock enable
+            .RST(sync_rst_cmd_n), // 1-bit input: Reset
+            .SHIFTOUT1(),
+            .SHIFTOUT2(),
+            .TBYTEOUT(),
+            .TFB(),
+            .TQ(),
+            .SHIFTIN1(0),
+            .SHIFTIN2(0),
+            .T1(0),
+            .T2(0),
+            .T3(0),
+            .T4(0),
+            .TBYTEIN(0),
+            .TCE(0)
+        );
 
                 // if dual rank enabled, then there will be two clk
         if(DUAL_RANK_DIMM) begin
-            // CK is the inverted DDR3 clock. Generate it with an ODDR (D1=0, D2=1) rather than a !clk in
-            // fabric: an inverter LUT puts a placement-dependent delay (up to ~1 ns here) on the clock
-            // path, and without ODELAY nothing compensates it.
+            wire ddr3_clk_rank1;
             `ifndef SIM_MODEL
-                ODDR #(.DDR_CLK_EDGE("SAME_EDGE"), .INIT(1'b0), .SRTYPE("SYNC")) ODDR_ck0 (
-                    .Q(ddr3_clk_inverted[0]), .C(i_ddr3_clk), .CE(1'b1), .D1(1'b0), .D2(1'b1), .R(1'b0), .S(1'b0));
+                OSERDESE2 #(
             `else
-                assign ddr3_clk_inverted[0] = !i_ddr3_clk;
+                OSERDESE2_model #(
             `endif
-            // CK is the inverted DDR3 clock. Generate it with an ODDR (D1=0, D2=1) rather than a !clk in
-            // fabric: an inverter LUT puts a placement-dependent delay (up to ~1 ns here) on the clock
-            // path, and without ODELAY nothing compensates it.
-            `ifndef SIM_MODEL
-                ODDR #(.DDR_CLK_EDGE("SAME_EDGE"), .INIT(1'b0), .SRTYPE("SYNC")) ODDR_ck1 (
-                    .Q(ddr3_clk_inverted[1]), .C(i_ddr3_clk), .CE(1'b1), .D1(1'b0), .D2(1'b1), .R(1'b0), .S(1'b0));
-            `else
-                assign ddr3_clk_inverted[1] = !i_ddr3_clk;
-            `endif
+                .DATA_RATE_OQ("DDR"),
+                .DATA_RATE_TQ("SDR"),
+                .DATA_WIDTH(8),
+                .INIT_OQ(1'b0),
+                .TRISTATE_WIDTH(1)
+            )
+            OSERDESE2_clk1(
+                .OFB(),
+                .OQ(ddr3_clk_rank1),
+                .CLK(i_ddr3_clk),
+                .CLKDIV(i_controller_clk),
+                .D1(1'b0), .D2(1'b1), .D3(1'b0), .D4(1'b1),
+                .D5(1'b0), .D6(1'b1), .D7(1'b0), .D8(1'b1),
+                .OCE(1'b1),
+                .RST(sync_rst_cmd_n),
+                .SHIFTOUT1(), .SHIFTOUT2(), .TBYTEOUT(), .TFB(), .TQ(),
+                .SHIFTIN1(0), .SHIFTIN2(0),
+                .T1(0), .T2(0), .T3(0), .T4(0), .TBYTEIN(0), .TCE(0)
+            );
             // OBUFDS: Differential Output Buffer
             // 7 Series
             // Xilinx HDL Libraries Guide, version 13.4
@@ -480,7 +531,7 @@ module ddr3_phy #(
             `endif
                 .O(o_ddr3_clk_p[1]), // Diff_p output (connect directly to top-level port)
                 .OB(o_ddr3_clk_n[1]), // Diff_n output (connect directly to top-level port)
-                .I(ddr3_clk_inverted[1]) // Buffer input
+                .I(ddr3_clk_rank1) // Buffer input
             );
             `ifndef SIM_MODEL
                 OBUFDS OBUFDS1_inst (
@@ -489,20 +540,11 @@ module ddr3_phy #(
             `endif
                 .O(o_ddr3_clk_p[0]), // Diff_p output (connect directly to top-level port)
                 .OB(o_ddr3_clk_n[0]), // Diff_n output (connect directly to top-level port)
-                .I(ddr3_clk_inverted[0]) // Buffer input
+                .I(ddr3_clk) // Buffer input
             );
             // End of OBUFDS_inst instantiation
         end
         else begin
-            // CK is the inverted DDR3 clock. Generate it with an ODDR (D1=0, D2=1) rather than a !clk in
-            // fabric: an inverter LUT puts a placement-dependent delay (up to ~1 ns here) on the clock
-            // path, and without ODELAY nothing compensates it.
-            `ifndef SIM_MODEL
-                ODDR #(.DDR_CLK_EDGE("SAME_EDGE"), .INIT(1'b0), .SRTYPE("SYNC")) ODDR_ck0 (
-                    .Q(ddr3_clk_inverted[0]), .C(i_ddr3_clk), .CE(1'b1), .D1(1'b0), .D2(1'b1), .R(1'b0), .S(1'b0));
-            `else
-                assign ddr3_clk_inverted[0] = !i_ddr3_clk;
-            `endif
             // OBUFDS: Differential Output Buffer
             // 7 Series
             // Xilinx HDL Libraries Guide, version 13.4
@@ -513,7 +555,7 @@ module ddr3_phy #(
             `endif
                 .O(o_ddr3_clk_p), // Diff_p output (connect directly to top-level port)
                 .OB(o_ddr3_clk_n), // Diff_n output (connect directly to top-level port)
-                .I(ddr3_clk_inverted[0]) // Buffer input
+                .I(ddr3_clk) // Buffer input
             );
         end
     end
@@ -1159,31 +1201,25 @@ module ddr3_phy #(
                     .DATA_RATE_OQ("DDR"), // DDR, SDR
                     .DATA_RATE_TQ("BUF"), // DDR, SDR
                     .DATA_WIDTH(8), // Parallel data width (2-8,10,14)
-                    .INIT_OQ(1'b1), // Initial value of OQ output (1'b0,1'b1)
-                `ifndef SIM_MODEL
-                    .IS_CLK_INVERTED(1'b1), // invert CLK in the OLOGIC: a !clk in fabric adds placement-dependent delay
-                `endif
+                    .INIT_OQ(1'b0), // Initial value of OQ output (1'b0,1'b1)
                     .TRISTATE_WIDTH(1)
                 )
                 OSERDESE2_dqs(
                     .OFB(), // 1-bit output: Feedback path for data
                     .OQ(oserdes_dqs[gen_index]), // 1-bit output: Data path output
                     .TQ(oserdes_dqs_tri_control[gen_index]),
-                `ifndef SIM_MODEL
-                    .CLK(i_ddr3_clk), // 1-bit input: High speed clock (inverted by IS_CLK_INVERTED)
-                `else
-                    .CLK(!i_ddr3_clk), // 1-bit input: High speed clock
-                `endif
+                    .CLK(i_ddr3_clk), // 1-bit input: Un-inverted high-speed clock (0 deg aligned to CLKDIV per UG471)
                     .CLKDIV(i_controller_clk), // 1-bit input: Divided clock
-                    // D1 - D8: 1-bit (each) input: Parallel data inputs (1-bit each)
-                    .D1(1'b1 && (i_controller_toggle_dqs || toggle_dqs_q)), //the last part will still have half dqs series
-                    .D2(1'b0 && (i_controller_toggle_dqs || toggle_dqs_q)),
-                    .D3(1'b1 && (i_controller_toggle_dqs || toggle_dqs_q) && !i_controller_write_leveling_calib),
-                    .D4(1'b0 && (i_controller_toggle_dqs || toggle_dqs_q)),
-                    .D5(1'b1 && i_controller_toggle_dqs && !i_controller_write_leveling_calib),
-                    .D6(1'b0 && i_controller_toggle_dqs),
-                    .D7(1'b1 && i_controller_toggle_dqs && !i_controller_write_leveling_calib),
-                    .D8(1'b0 && i_controller_toggle_dqs),
+                    // D1 - D8: WRITE_DQS_180=1 shifts rising edge +0.5 tCK (+180 deg) relative to i_ddr3_clk;
+                    // WRITE_DQS_180=0 keeps the original inverted-CK DQS phase without IS_CLK_INVERTED.
+                    .D1(WRITE_DQS_180 ? (1'b1 && toggle_dqs_q && !i_controller_write_leveling_calib) : 1'b0),
+                    .D2(WRITE_DQS_180 ? 1'b0 : (1'b1 && (i_controller_toggle_dqs || toggle_dqs_q))),
+                    .D3(WRITE_DQS_180 ? (1'b1 && (i_controller_toggle_dqs || toggle_dqs_q)) : 1'b0),
+                    .D4(WRITE_DQS_180 ? 1'b0 : (1'b1 && (i_controller_toggle_dqs || toggle_dqs_q) && !i_controller_write_leveling_calib)),
+                    .D5(WRITE_DQS_180 ? (1'b1 && (i_controller_toggle_dqs || toggle_dqs_q) && !i_controller_write_leveling_calib) : 1'b0),
+                    .D6(WRITE_DQS_180 ? 1'b0 : (1'b1 && i_controller_toggle_dqs && !i_controller_write_leveling_calib)),
+                    .D7(WRITE_DQS_180 ? (1'b1 && i_controller_toggle_dqs && !i_controller_write_leveling_calib) : 1'b0),
+                    .D8(WRITE_DQS_180 ? 1'b0 : (1'b1 && i_controller_toggle_dqs && !i_controller_write_leveling_calib)),
                     .T1(i_controller_dqs_tri_control),
                     .TCE(1'b1),
                     .OCE(1'b1), // 1-bit input: Output data clock enable
