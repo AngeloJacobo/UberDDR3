@@ -261,6 +261,12 @@ module spd_reader (
                                     uart_text[30*8-1:8] <= "Module Type: SO-DIMM";
                                     uart_text[7:0] <= 8'h0a;
                                 end
+                                default: begin // other module types (e.g. Mini-UDIMM, 72b-SO-UDIMM, LRDIMM): print the raw code
+                                    uart_start_send <= 1'b1;
+                                    uart_text_length <= 18; 
+                                    uart_text[30*8-1:8] <= {"Module Type: 0x", hex_to_ascii(miso_data[7:4]), hex_to_ascii(miso_data[3:0])};
+                                    uart_text[7:0] <= 8'h0a;
+                                end
                             endcase
                         end
                         4: begin
