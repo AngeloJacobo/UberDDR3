@@ -2348,6 +2348,10 @@ module ddr3_controller #(
             
             // abort any outgoing ack when cyc is low
             if(!i_wb_cyc && final_calibration_done) begin
+                // no read is left in the pipe, so the writing and the reading side must restart at the same o_wb_data_q
+                index_read_pipe <= 0;
+                index_wb_data <= 0;
+                index_wb_data_lane_q <= {LANES{1'b0}};
                 for(index = 0; index < MAX_ADDED_READ_ACK_DELAY; index = index + 1) begin
                     o_wb_ack_read_q[index] <= 0;
                 end
@@ -2438,7 +2442,7 @@ module ddr3_controller #(
     always @(posedge i_controller_clk) begin
         lane_bsref_q   <= lane;
         lane_dqs_q     <= lane;
-        lane_phy_cnt_q <= lane;
+        lane_phy_cnt_q <= wb2_update ? wb2_write_lane : lane; // wb2 writes change lane and pulse ld on the same edge
         cur_bsref_q    <= i_phy_iserdes_bitslip_reference[lane_bsref_q*serdes_ratio*2 +: 8];
         cur_dqs_q      <= i_phy_iserdes_dqs[serdes_ratio*2*lane_dqs_q +: 8];
     end
