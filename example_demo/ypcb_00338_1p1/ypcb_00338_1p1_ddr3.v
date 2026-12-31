@@ -85,9 +85,7 @@ module ypcb_00338_1p1_ddr3 #(
         .BIST_TEST_DATAMASK(0),
         .ECC_ENABLE(0),
         .SPEED_BIN(1),
-`ifdef UBERDDR3_WRITE_DQS_180
-        .WRITE_DQS_180(WRITE_DQS_180),
-`endif
+        .WRITE_DQS_180(WRITE_DQS_180), // also selects NO_ODELAY_UNINVERTED_CLK
         .SDRAM_CAPACITY(4)
     ) ddr3_top_inst (
         .i_controller_clk(controller_clk),
