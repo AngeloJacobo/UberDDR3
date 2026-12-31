@@ -59,7 +59,9 @@ module ddr3_top #(
     parameter[2:0] RTT_NOM = 3'b011, //RTT Nominal (3'b000 = disabled, 3'b001 = RZQ/4, 3'b010 = RZQ/2 , 3'b011 = RZQ/6, RZQ = 240ohms)  (only change when you know what you are doing)
     parameter[1:0] SELF_REFRESH = 2'b00, // 0 = use i_user_self_refresh input, 1 = Self-refresh mode is enabled after 64 controller clock cycles of no requests, 2 = 128 cycles, 3 = 256 cycles
     parameter      IODELAY_GRP = "DDR3-GROUP", // unique IODELAY_GROUP name per DDR3 channel
-    parameter[0:0] WRITE_DQS_180 = 1'b0, // 1 = shift write DQS rising edge +180 deg (+0.5 tCK) for HR-bank fly-by tDQSS centering
+    // NO_ODELAY_UNINVERTED_CLK and WRITE_DQS_180 only apply when ODELAY_SUPPORTED = 0:
+    parameter[0:0] NO_ODELAY_UNINVERTED_CLK = 0, // 1 = CK from an OSERDES and DQS OSERDES clocked by the non-inverted DDR3 clock (Kintex-7 HR banks with openXC7), 0 = CK from an ODDR and inverted DQS OSERDES clock (default)
+    parameter[0:0] WRITE_DQS_180 = 1'b0, // 1 = shift write DQS +0.5 tCK, implies NO_ODELAY_UNINVERTED_CLK = 1. Board-specific: violates tDQSS unless the board/IO skew needs it
     parameter // The next parameters act more like a localparam (since user does not have to set this manually) but was added here to simplify port declaration
                 DQ_BITS = 8,  //device width (fixed to 8, if DDR3 is x16 then BYTE_LANES will be 2 while )
                 serdes_ratio = 4, // this controller is fixed as a 4:1 memory controller (CONTROLLER_CLK_PERIOD/DDR3_CLK_PERIOD = 4)
@@ -347,6 +349,7 @@ ddr3_top #(
                 .ODELAY_SUPPORTED(ODELAY_SUPPORTED), //set to 1 when ODELAYE2 is supported
                 .DUAL_RANK_DIMM(DUAL_RANK_DIMM), // enable dual rank DIMM (1 =  enable, 0 = disable)
                 .IODELAY_GRP(IODELAY_GRP), // unique IODELAY_GROUP name per DDR3 channel
+                .NO_ODELAY_UNINVERTED_CLK(NO_ODELAY_UNINVERTED_CLK),
                 .WRITE_DQS_180(WRITE_DQS_180)
             ) ddr3_phy_inst (
                 .i_controller_clk(i_controller_clk), 
