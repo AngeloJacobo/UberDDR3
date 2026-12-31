@@ -1,6 +1,8 @@
 `timescale 1ps/1ps
 
-module clk_wiz
+module clk_wiz #(
+  parameter integer DDR3_SPEED = 667
+)
  (
   input wire         clk_in1,
   output wire        clk_out1,
@@ -18,23 +20,28 @@ module clk_wiz
 
   wire clkfbout;
 
+  localparam integer VCO_MULT = (DDR3_SPEED == 1066) ? 32 :
+                                (DDR3_SPEED == 800)  ? 24 : 20;
+  localparam integer REF_DIV  = (DDR3_SPEED == 1066) ? 8 :
+                                (DDR3_SPEED == 800)  ? 6 : 5;
+
   PLLE2_ADV
   #(.BANDWIDTH            ("OPTIMIZED"),
     .COMPENSATION         ("INTERNAL"),
     .STARTUP_WAIT         ("FALSE"),
     .DIVCLK_DIVIDE        (1),
-    .CLKFBOUT_MULT        (20), // 50 MHz * 20 = 1000 MHz
+    .CLKFBOUT_MULT        (VCO_MULT), // 50 MHz * {20,24,32} = {1000,1200,1600} MHz VCO
     .CLKFBOUT_PHASE       (0.000),
-    .CLKOUT0_DIVIDE       (12), // 1000 MHz / 12 = 83.333 MHz
-    .CLKOUT0_PHASE        (0.000),
+    .CLKOUT0_DIVIDE       (12), // {83.333, 100, 133.333} MHz controller_clk
+    .CLKOUT0_PHASE        (33.750), // +9 VCO taps (+135 deg of ddr3_clk): midpoint of CMD(0..45) & DQ(22.5..67.5) windows
     .CLKOUT0_DUTY_CYCLE   (0.500),
-    .CLKOUT1_DIVIDE       (3), // 1000 MHz / 3 = 333.333 MHz, 0 phase
+    .CLKOUT1_DIVIDE       (3), // {333.333, 400, 533.333} MHz, 0 phase
     .CLKOUT1_PHASE        (0.000),
     .CLKOUT1_DUTY_CYCLE   (0.500),
-    .CLKOUT2_DIVIDE       (5), // 1000 MHz / 5 = 200 MHz
+    .CLKOUT2_DIVIDE       (REF_DIV), // 200 MHz IDELAYCTRL ref_clk
     .CLKOUT2_PHASE        (0.000),
     .CLKOUT2_DUTY_CYCLE   (0.500),
-    .CLKOUT3_DIVIDE       (3), // 1000 MHz / 3 = 333.333 MHz, 90 phase
+    .CLKOUT3_DIVIDE       (3), // {333.333, 400, 533.333} MHz, 90 phase
     .CLKOUT3_PHASE        (90.000),
     .CLKOUT3_DUTY_CYCLE   (0.500),
     .CLKIN1_PERIOD        (20.000) // 50 MHz input

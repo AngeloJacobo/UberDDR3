@@ -24,7 +24,18 @@ TOP_VERILOG ?= ${TOP}.v
 
 PNR_DEBUG ?= # --verbose --debug
 PNR_ARGS ?=
+BYTE_LANES ?= 8
+DDR3_SPEED ?= 667
+
+ifeq ($(DDR3_SPEED),667)
 PNR_FREQ_MHZ ?= 83.333
+else ifeq ($(DDR3_SPEED),800)
+PNR_FREQ_MHZ ?= 100
+else ifeq ($(DDR3_SPEED),1066)
+PNR_FREQ_MHZ ?= 133.333
+else
+$(error Unsupported DDR3_SPEED=${DDR3_SPEED} (expected 667, 800, or 1066))
+endif
 
 JTAG_LINK ?= -c digilent_hs3
 
@@ -38,7 +49,7 @@ program: ${PROJECT}_openxc7.bit
 	openFPGALoader ${JTAG_LINK} --bitstream $<
 
 ${PROJECT}.json: ${TOP_VERILOG} ${ADDITIONAL_SOURCES} Makefile
-	yosys -p "read_verilog $< ${ADDITIONAL_SOURCES}; synth_xilinx -flatten -abc9 ${SYNTH_OPTS} -arch xc7 -top ${TOP_MODULE}; write_json ${PROJECT}.json"
+	yosys -p "read_verilog $< ${ADDITIONAL_SOURCES}; chparam -set BYTE_LANES ${BYTE_LANES} -set DDR3_SPEED ${DDR3_SPEED} ${TOP_MODULE}; synth_xilinx -flatten -abc9 ${SYNTH_OPTS} -arch xc7 -top ${TOP_MODULE}; write_json ${PROJECT}.json"
 
 # The chip database only needs to be generated once
 # that is why we don't clean it with make clean
