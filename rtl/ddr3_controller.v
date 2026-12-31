@@ -3199,7 +3199,10 @@ ANALYZE_DATA_LOW_FREQ: if(DLL_OFF) begin // read_data_store should have the expe
                                     // first assumption: controller DQ is 1 CONTROLLER CYCLE late WHEN WRITING (data is written to address 1 and not address 0)
                                     if(!lane_write_dq_late[lane]) begin // lane_write_dq_late is not yet set so we know this first assunmption is not yet tested
                                         state_calibrate <= ISSUE_WRITE_1; // start writing again (the next write should fix the late DQ for this current lane)
-                                        data_start_index[lane] <= 1; // stage2_data_unaligned is forwarded to stage[1] so we are now 8-bursts early, since assumption is we are 1 controller cycle early then data_start_index is 64 
+                                        // A 16-bit stride misses the prefix starting in byte 7.
+                                        // Forward one BL8 word but delay by one byte in that case.
+                                        // Keep the nonzero sentinel for the original whole-word retry.
+                                        data_start_index[lane] <= (read_lane_data[63:56] == write_pattern[7:0]) ? 7'd8 : 7'd1;
                                         lane_write_dq_late[lane] <= 1'b1;
                                         `ifdef UART_DEBUG_ALIGN
                                             uart_start_send <= 1'b1;
