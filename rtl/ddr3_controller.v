@@ -3752,7 +3752,7 @@ ALTERNATE_WRITE_READ: if(!o_wb_stall_bist_fsm_q) begin
         end
         else if(ECC_ENABLE == 1) begin : ecc_enable_1_correct_data
             wire[wb_data_bits-1:0] correct_data_orig;
-            assign correct_data = {
+            assign correct_data_orig = {
                 {(wb_sel_bits/8){check_test_address_counter[0 +: 8] ^ 8'hA5,  // Byte 7
                 check_test_address_counter[0 +: 8] | 8'h1A,  // Byte 6
                 check_test_address_counter[0 +: 8] & 8'h33,  // Byte 5
@@ -3766,7 +3766,7 @@ ALTERNATE_WRITE_READ: if(!o_wb_stall_bist_fsm_q) begin
         end
         else if(ECC_ENABLE == 2) begin : ecc_enable_2_correct_data
             wire[wb_data_bits-1:0] correct_data_orig;
-            assign correct_data = {
+            assign correct_data_orig = {
                 {(wb_sel_bits/8){check_test_address_counter[0 +: 8] ^ 8'hA5,  // Byte 7
                 check_test_address_counter[0 +: 8] | 8'h1A,  // Byte 6
                 check_test_address_counter[0 +: 8] & 8'h33,  // Byte 5
